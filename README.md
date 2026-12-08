@@ -15,10 +15,14 @@ pio run -e release -t upload
 pio device monitor
 ```
 
+**New here? Start with [USAGE.md](USAGE.md)**: get the app, flash the board, connect it to
+Wi-Fi, open the page, and reset it for a new network.
+
 ## Documentation
 
 | | |
 |---|---|
+| [USAGE.md](USAGE.md) | How to run it: app, flashing, Wi-Fi setup, web page, reset, troubleshooting |
 | [docs/](docs/README.md) | Architecture, control loop, state machines, protocol, buffering, provisioning/OTA, hardware, build & test, all with diagrams |
 | [include/PIVOT_FIRMWARE_SPEC.md](include/PIVOT_FIRMWARE_SPEC.md) | The spec |
 | [Mobile/](Mobile/README.md) | Android app (React Native / Expo) that provisions a board over BLE: server settings + Wi-Fi |
