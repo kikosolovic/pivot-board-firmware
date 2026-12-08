@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PIVOT simulator: step on the board</title>
+<style>
+  :root { --bg:#111418; --panel:#1b2027; --line:#2f3742; --text:#e6e9ee; --muted:#8b95a3; --accent:#4fb3ff; --warn:#ffb347; --bad:#ff5c5c; --ok:#5cd67a; --deck:#232a33; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 system-ui,sans-serif; }
+  header { padding:10px 16px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; background:var(--panel); }
+  header b { font-size:16px; }
+  header a { color:var(--accent); margin-left:auto; }
+  .pill { padding:2px 9px; border-radius:10px; background:#2a313b; font-variant-numeric:tabular-nums; }
+  .tag { font-size:11px; font-weight:700; padding:1px 7px; border-radius:9px; background:var(--warn); color:#111; }
+  #sock.off { color:var(--bad); }
+  main { display:grid; grid-template-columns:minmax(300px,560px) minmax(260px,1fr); gap:16px; padding:16px; max-width:1100px; margin:0 auto; }
+  @media (max-width:820px) { main { grid-template-columns:1fr; } }
+  section { background:var(--panel); border-radius:8px; padding:14px; }
+  h2 { margin:0 0 10px; font-size:13px; color:var(--muted); font-weight:600; text-transform:uppercase; letter-spacing:.04em; }
+  .hint { color:var(--muted); font-size:13px; margin:8px 0 0; }
+  svg { width:100%; display:block; touch-action:none; user-select:none; }
+  .deck { fill:var(--deck); stroke:var(--line); stroke-width:2; cursor:crosshair; }
+  .grid { stroke:#2c343e; stroke-width:1; }
+  .scale rect.body { fill:#1a1f26; stroke:var(--line); stroke-width:2; transition:stroke .15s, fill .15s; }
+  .scale { cursor:pointer; outline:none; }
+  .scale:hover rect.body { stroke:var(--accent); }
+  .scale:focus-visible rect.body { stroke:var(--accent); stroke-width:3; }
+  .scale.on rect.body { fill:#1d2c3a; stroke:var(--accent); stroke-width:3; }
+  .scale .foot { fill:var(--accent); opacity:0; transition:opacity .15s; }
+  .scale.on .foot { opacity:.9; }
+  .scale text { fill:var(--text); font-size:13px; text-anchor:middle; pointer-events:none; font-variant-numeric:tabular-nums; }
+  .scale text.lbl { fill:var(--muted); font-size:11px; font-weight:600; }
+  .scale rect.fill { fill:var(--accent); opacity:.35; pointer-events:none; }
+  .axis { fill:var(--muted); font-size:11px; }
+  #cop { fill:var(--warn); }
+  #truecop { fill:none; stroke:var(--warn); stroke-width:1.5; stroke-dasharray:3 3; opacity:.7; }
+  #lean { stroke:var(--text); stroke-width:1.5; opacity:.6; }
+  #tiltarrow { stroke:var(--ok); stroke-width:3; fill:none; marker-end:url(#ah); }
+  .btns { display:flex; flex-wrap:wrap; gap:8px; }
+  button { font:inherit; font-weight:600; padding:8px 13px; border-radius:6px; border:1px solid var(--line); background:#232a33; color:var(--text); cursor:pointer; }
+  button:disabled { opacity:.35; cursor:default; }
+  button:focus-visible, input:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  button.go { border-color:var(--accent); }
+  button.hot { border-color:var(--warn); color:var(--warn); }
+  button.stop { background:var(--bad); border-color:var(--bad); color:#fff; }
+  #estop { border:2px solid var(--bad); color:var(--bad); background:transparent; }
+  #estop.held { background:var(--bad); color:#fff; }
+  .row { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin-bottom:10px; }
+  input[type=number] { width:76px; font:inherit; background:#232a33; color:var(--text); border:1px solid var(--line); border-radius:5px; padding:4px 6px; }
+  input[type=checkbox] { width:16px; height:16px; accent-color:var(--accent); vertical-align:middle; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  td { padding:4px; border-bottom:1px solid #262c35; }
+  td:first-child { color:var(--muted); }
+  td.n { text-align:right; }
+  #msg { min-height:1.4em; font-size:13px; color:var(--muted); margin-top:8px; }
+  #msg.ok { color:var(--ok); } #msg.bad { color:var(--bad); }
+  .stack { display:grid; gap:16px; align-content:start; }
+  .scale rect.fill.neg { fill:var(--bad); opacity:.25; }
+  .scale text.dist { fill:var(--warn); font-size:11px; font-weight:700; }
+  #warn { display:none; margin:0 0 12px; padding:9px 12px; border-radius:6px; border:1px solid var(--warn); color:var(--warn); font-size:13px; }
+  #warn.show { display:block; }
+  .act { display:grid; grid-template-columns:52px 1fr; gap:4px 10px; align-items:center; margin-bottom:12px; }
+  .act b { font-size:13px; }
+  .track { position:relative; height:16px; border-radius:8px; background:#232a33; border:1px solid var(--line); overflow:hidden; }
+  .track .mid { position:absolute; left:50%; top:0; bottom:0; width:1px; background:var(--muted); }
+  .track .bar { position:absolute; top:2px; bottom:2px; background:var(--accent); border-radius:6px; }
+  .ends { grid-column:2; display:flex; justify-content:space-between; font-size:11px; color:var(--muted); }
+  .astate { grid-column:2; font-size:13px; font-variant-numeric:tabular-nums; }
+  .chips { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; margin-top:8px; text-align:center; font-variant-numeric:tabular-nums; }
+  .chips div { background:#232a33; border-radius:6px; padding:5px 0; font-size:13px; }
+  .chips span { display:block; color:var(--muted); font-size:11px; }
+  #dstate { font-weight:600; }
+</style>
+</head>
+<body>
+<header>
+  <b>Step on the board</b><span class="tag">SIMULATED</span>
+  <span>op <span class="pill" id="op">-</span></span>
+  <span id="sock" class="off">connecting…</span>
+  <a href="/">Debug page</a>
+</header>
+<main>
+  <section>
+    <h2>Board, top view</h2>
+    <div id="warn"></div>
+    <svg id="svg" viewBox="0 0 400 420" aria-label="Balance board seen from above with four scales">
+      <defs>
+        <marker id="ah" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+          <path d="M0 0 L10 5 L0 10 z" fill="#5cd67a"/>
+        </marker>
+        <path id="footshape" d="M0-30 C14-30 18-14 16 2 C14 18 10 30 0 30 C-10 30-14 18-16 2 C-18-14-14-30 0-30 Z"/>
+      </defs>
+      <text class="axis" x="200" y="13" text-anchor="middle">front</text>
+      <text class="axis" x="200" y="417" text-anchor="middle">back</text>
+      <rect class="deck" id="deck" x="10" y="20" width="380" height="380" rx="26"/>
+      <line class="grid" x1="200" y1="30" x2="200" y2="390"/>
+      <line class="grid" x1="20" y1="210" x2="380" y2="210"/>
+      <circle class="grid" cx="200" cy="210" r="70" fill="none"/>
+      <g id="scales"></g>
+      <path id="tiltarrow" d="M200 210 L200 210" visibility="hidden"/>
+      <line id="lean" x1="0" y1="0" x2="0" y2="0" visibility="hidden"/>
+      <circle id="truecop" r="9" visibility="hidden"/>
+      <circle id="cop" r="7" visibility="hidden"/>
+    </svg>
+    <p class="hint">Click a scale to step on or off it; your weight is shared by the scales you stand on. Drag on the deck to shift your weight. Orange dot: centre of pressure the board measures (dashed ring: the true one). Green arrow: which way the platform is tilting.</p>
+  </section>
+
+  <div class="stack">
+    <section>
+      <h2>You</h2>
+      <div class="row">
+        <label>Weight <input type="number" id="mass" min="1" max="200" step="1" value="75"> kg</label>
+        <label><input type="checkbox" id="sway"> natural sway</label>
+      </div>
+      <div class="btns">
+        <button id="stepoff" type="button">Step off</button>
+        <button id="both" type="button">Stand on all four</button>
+        <button id="centre" type="button">Centre weight</button>
+      </div>
+    </section>
+
+    <section>
+      <h2>Session</h2>
+      <div class="btns">
+        <button data-c="calibrate" data-in="IDLE READY" class="go">Calibrate</button>
+        <button data-c="passive" data-in="READY" class="go">Passive</button>
+        <button data-c="active" data-in="READY" class="hot">Active</button>
+        <button data-c="stop" data-in="PASSIVE ACTIVE PAUSED CALIBRATING" class="stop">Stop</button>
+        <button data-c="clear_fault" data-in="FAULT">Clear fault</button>
+        <button id="estop" type="button">Press E-stop</button>
+      </div>
+      <div id="fault" class="hint" style="color:var(--bad)" hidden></div>
+      <div id="msg">Calibrate with nobody on the board (it zeroes the scales), then step on and start Active.</div>
+    </section>
+
+    <section>
+      <h2>Readings</h2>
+      <table>
+        <tr><td>total measured</td><td class="n" id="r_total">-</td></tr>
+        <tr><td>CoP x / y</td><td class="n" id="r_cop">-</td></tr>
+        <tr><td>tilt (AHRS) roll / pitch</td><td class="n" id="r_ahrs">-</td></tr>
+        <tr><td>tilt (true) roll / pitch</td><td class="n" id="r_true">-</td></tr>
+        <tr><td>ADRC setpoint roll / pitch</td><td class="n" id="r_sp">-</td></tr>
+      </table>
+    </section>
+
+    <section>
+      <h2>Actuators</h2>
+      <div class="act">
+        <b>Roll</b>
+        <div class="track"><div class="mid"></div><div class="bar" id="ab0"></div></div>
+        <div class="ends"><span>◀ left side down</span><span>right side down ▶</span></div>
+        <div class="astate" id="as0">-</div>
+      </div>
+      <div class="act">
+        <b>Pitch</b>
+        <div class="track"><div class="mid"></div><div class="bar" id="ab1"></div></div>
+        <div class="ends"><span>◀ front down</span><span>front up ▶</span></div>
+        <div class="astate" id="as1">-</div>
+      </div>
+      <p class="hint" id="ahint">Speed command from the balance controller, after the speed limit: 100 % is full actuator speed. 0 means holding still (the actuators lock in place).</p>
+    </section>
+
+    <section>
+      <h2>Disruption</h2>
+      <div id="dstate">-</div>
+      <div class="chips">
+        <div><span>FL</span><b id="dc0">-</b></div><div><span>FR</span><b id="dc1">-</b></div>
+        <div><span>BL</span><b id="dc2">-</b></div><div><span>BR</span><b id="dc3">-</b></div>
+      </div>
+      <p class="hint" id="dhint">In Active mode the board adds random virtual loads to the scales (% of your body weight). The controller tilts the board as if you had shifted your weight that way, and you balance against it.</p>
+    </section>
+  </div>
+</main>
+<script>
+(function () {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const NS = 'http://www.w3.org/2000/svg';
+  const L = 200;                     // HALF_SPAN_MM, same as the board
+  const CX = 200, CY = 210, S = 140 / L;   // deck centre and px per mm
+  const NAMES = ['FL', 'FR', 'BL', 'BR'];
+  const POS = [[-L, L], [L, L], [-L, -L], [L, -L]];   // mm, x right, y front
+  const px = (x, y) => [CX + x * S, CY - y * S];
+  const mm = (sx, sy) => [(sx - CX) / S, (CY - sy) / S];
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+  // ---- scales
+  const scales = POS.map((p, i) => {
+    const [x, y] = px(p[0], p[1]);
+    const g = document.createElementNS(NS, 'g');
+    g.setAttribute('class', 'scale'); g.setAttribute('tabindex', '0'); g.setAttribute('role', 'button');
+    g.setAttribute('aria-label', 'Scale ' + NAMES[i]);
+    g.innerHTML =
+      '<rect class="body" x="' + (x - 50) + '" y="' + (y - 50) + '" width="100" height="100" rx="12"/>' +
+      '<rect class="fill" x="' + (x - 46) + '" width="92" rx="9"/>' +
+      '<use class="foot" href="#footshape" transform="translate(' + x + ' ' + (y - 4) + ') scale(.9)' + (i % 2 ? '' : ' scale(-1 1)') + '"/>' +
+      '<text class="lbl" x="' + x + '" y="' + (y - 34) + '">' + NAMES[i] + '</text>' +
+      '<text class="kg" x="' + x + '" y="' + (y + 42) + '">-</text>' +
+      '<text class="dist" x="' + x + '" y="' + (y + 24) + '"></text>';
+    $('scales').appendChild(g);
+    const toggle = () => setFeet(feet ^ (1 << i));
+    g.addEventListener('click', toggle);
+    g.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
+    g.addEventListener('pointerdown', (e) => e.stopPropagation());   // not a deck drag
+    return { g: g, x: x, y: y, kg: g.querySelector('.kg'), fill: g.querySelector('.fill'), dist: g.querySelector('.dist') };
+  });
+
+  // ---- talking to the simulator
+  let feet = 0, lean = [0, 0], touched = 0, timer = null, pendingFields = {};
+  function post(fields) {
+    touched = performance.now();
+    Object.assign(pendingFields, fields);
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      const body = new URLSearchParams(pendingFields); pendingFields = {};
+      fetch('/api/sim', { method: 'POST', body: body }).catch(() => {});
+    }, 60);
+  }
+  function setFeet(f) {
+    feet = f & 15;
+    drawFeet();
+    post({ feet: feet, person: feet ? 1 : 0, mass: $('mass').value });
+  }
+  function drawFeet() { scales.forEach((s, i) => s.g.classList.toggle('on', !!(feet & (1 << i)))); }
+  function setLean(x, y) {
+    lean = [Math.round(clamp(x, -L, L)), Math.round(clamp(y, -L, L))];
+    drawLean();
+    post({ x: lean[0], y: lean[1] });
+  }
+  function drawLean() {
+    const nFeet = [0, 1, 2, 3].filter((i) => feet & (1 << i)).length;
+    const show = nFeet >= 2 && (lean[0] || lean[1]);   // with one foot all weight stays on that scale
+    const [x, y] = px(lean[0], lean[1]);
+    $('lean').setAttribute('visibility', show ? 'visible' : 'hidden');
+    $('lean').setAttribute('x1', CX); $('lean').setAttribute('y1', CY);
+    $('lean').setAttribute('x2', x); $('lean').setAttribute('y2', y);
+  }
+
+  $('stepoff').onclick = () => setFeet(0);
+  $('both').onclick = () => setFeet(15);
+  $('centre').onclick = () => setLean(0, 0);
+  $('mass').addEventListener('input', () => post({ mass: $('mass').value }));
+  $('sway').addEventListener('change', () => post({ sway: $('sway').checked ? 1 : 0 }));
+  $('estop').onclick = () => {
+    const held = !$('estop').classList.contains('held');
+    $('estop').classList.toggle('held', held); $('estop').textContent = held ? 'Release E-stop' : 'Press E-stop';
+    post({ estop: held ? 1 : 0 });
+  };
+
+  // Drag on the deck: shift your weight toward the pointer.
+  const svg = $('svg');
+  function svgPoint(e) {
+    const p = svg.createSVGPoint(); p.x = e.clientX; p.y = e.clientY;
+    return p.matrixTransform(svg.getScreenCTM().inverse());
+  }
+  let dragging = false;
+  svg.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('.scale')) return;
+    dragging = true; svg.setPointerCapture(e.pointerId);
+    const p = svgPoint(e); setLean(...mm(p.x, p.y));
+  });
+  svg.addEventListener('pointermove', (e) => { if (dragging) { const p = svgPoint(e); setLean(...mm(p.x, p.y)); } });
+  svg.addEventListener('pointerup', () => { dragging = false; });
+  svg.addEventListener('pointercancel', () => { dragging = false; });
+
+  // ---- session commands (same API as the debug page)
+  const REASONS = ['ok', 'not allowed in this state', 'bad arguments', 'unknown command', 'board busy', 'not implemented', 'failed'];
+  const buttons = Array.from(document.querySelectorAll('button[data-c]'));
+  let opNow = '', pending = null, lastRes = 0;
+  const FAULTS = ['', 'E-stop pressed', 'a load cell stopped answering', 'a sensor gave an invalid value',
+    'a load cell is saturated', 'tilt beyond the safety limit', 'total load out of range (check the scales are zeroed)',
+    'control loop running late', 'self-test failed', 'IMU stopped answering', 'actuator fault'];
+  function say(t, c) { $('msg').textContent = t; $('msg').className = c || ''; }
+  function updateButtons() { buttons.forEach((b) => { b.disabled = !!pending || !b.dataset.in.split(' ').includes(opNow); }); }
+  buttons.forEach((b) => b.addEventListener('click', async () => {
+    const c = b.dataset.c, label = b.textContent;
+    if (c === 'calibrate' && feet) say('Calibrating with someone on the board: the scales will zero with your weight on them.', 'bad');
+    pending = { label: label, id: 0 }; updateButtons();
+    try {
+      const r = await fetch('/api/cmd', { method: 'POST', body: new URLSearchParams({ c: c }) });
+      if (!r.ok) throw new Error(await r.text());
+      pending.id = (await r.json()).id;
+      setTimeout(() => { if (pending && pending.label === label) { pending = null; say(label + ': no answer.', 'bad'); updateButtons(); } }, 3000);
+    } catch (err) { pending = null; say(label + ': ' + err.message, 'bad'); updateButtons(); }
+  }));
+
+  // ---- live data
+  const f2 = (v) => v.toFixed(2);
+  function render(d) {
+    $('op').textContent = d.op; opNow = d.op;
+    const [id, ok, reason] = d.cmd || [0, 0, 0];
+    if (id && id !== lastRes) {
+      lastRes = id;
+      if (pending && pending.id === id) {
+        say(pending.label + (ok ? ': accepted, now ' + d.op + '.' : ': rejected (' + (REASONS[reason] || reason) + ').'), ok ? 'ok' : 'bad');
+        pending = null;
+      }
+    }
+    updateButtons();
+    $('fault').hidden = !d.fault;
+    if (d.fault) $('fault').textContent = 'Fault: ' + (FAULTS[d.fault] || ('code ' + d.fault)) + '. Fix the cause, then Clear fault.';
+    const sm = d.sim;
+    if (!sm) { say('This firmware is not the simulator build (pio run -e sim).', 'bad'); return; }
+
+    if (performance.now() - touched > 1500) {   // follow the board unless the user just changed something
+      feet = sm.feet; lean = sm.lean.slice(); drawFeet(); drawLean();
+      if (document.activeElement !== $('mass')) $('mass').value = Math.round(sm.mass);
+      $('sway').checked = !!sm.sway;
+      $('estop').classList.toggle('held', !!sm.estop); $('estop').textContent = sm.estop ? 'Release E-stop' : 'Press E-stop';
+    }
+    const maxKg = Math.max(40, sm.mass);
+    const fix0 = (v, n) => { const t = v.toFixed(n); return /^-0\.?0*$/.test(t) ? t.slice(1) : t; };   // no "-0.0"
+    scales.forEach((s, i) => {
+      const kg = d.lc[i];
+      s.kg.textContent = fix0(kg, 1) + ' kg';
+      const h = clamp(Math.abs(kg) / maxKg, 0, 1) * 92;
+      s.fill.setAttribute('y', s.y + 46 - h); s.fill.setAttribute('height', h);
+      s.fill.classList.toggle('neg', kg < -0.5);   // a negative reading is a zeroing problem, not weight
+      const off = d.off[i];
+      s.dist.textContent = Math.abs(off) >= 0.05 ? (off > 0 ? '+' : '') + off.toFixed(1) + ' %BW' : '';
+    });
+    const show = (el, on, x, y) => { el.setAttribute('visibility', on ? 'visible' : 'hidden'); if (on) { el.setAttribute('cx', x); el.setAttribute('cy', y); } };
+    const [cx, cy] = px(d.cop.x, d.cop.y);
+    show($('cop'), d.cop.v, cx, cy);
+    const [tx, ty] = px(sm.cop[0], sm.cop[1]);
+    show($('truecop'), !!sm.person, tx, ty);
+    // Downhill arrow: roll + = right side down, pitch + = front up (downhill = back).
+    const k = 22, ax = CX + sm.tilt[0] * k, ay = CY + sm.tilt[1] * k;
+    const tilted = Math.hypot(sm.tilt[0], sm.tilt[1]) > 0.05;
+    $('tiltarrow').setAttribute('visibility', tilted ? 'visible' : 'hidden');   // hidden path would still draw its arrowhead
+    if (tilted) $('tiltarrow').setAttribute('d', 'M' + CX + ' ' + CY + ' L' + ax + ' ' + ay);
+
+    const total = d.lc.reduce((a, v) => a + v, 0);
+    $('r_total').textContent = fix0(total, 1) + ' kg';
+    // Scales not zeroed: they read weight (or negative weight) with nobody on.
+    const zeroOff = !sm.person && Math.abs(total) > 3;
+    $('warn').className = zeroOff ? 'show' : '';
+    if (zeroOff) {
+      $('warn').textContent = 'The scales are not zeroed: they read ' + fix0(total, 1) + ' kg with nobody on the board. ' +
+        'Step off and run Calibrate (it zeroes them; calibrating with someone on bakes their weight in).';
+    }
+    $('r_cop').textContent = d.cop.v ? d.cop.x.toFixed(0) + ' / ' + d.cop.y.toFixed(0) + ' mm' : 'nobody on the board';
+    $('r_ahrs').textContent = d.ahrs ? f2(d.ahrs.e[0]) + '° / ' + f2(d.ahrs.e[1]) + '°' : '-';
+    $('r_true').textContent = f2(sm.tilt[0]) + '° / ' + f2(sm.tilt[1]) + '°';
+    const en = d.adrc && d.adrc.en;
+    $('r_sp').textContent = en ? f2(d.adrc.r[0]) + '° / ' + f2(d.adrc.r[1]) + '°' : 'controller idle';
+    renderActuators(sm, en, d.op);
+    renderDisruption(d);
+  }
+
+  // Actuators: the command actually applied (after the slew limit), -1..+1.
+  const DIRS = [['left side down', 'right side down'], ['front down', 'front up']];
+  function renderActuators(sm, en, op) {
+    for (let i = 0; i < 2; i++) {
+      const u = clamp(sm.act[i], -1, 1), pct = Math.round(Math.abs(u) * 100);
+      const bar = $('ab' + i);
+      bar.style.left = (u >= 0 ? 50 : 50 + u * 50) + '%';
+      bar.style.width = Math.abs(u) * 50 + '%';
+      let t;
+      if (!en && Math.abs(u) < 0.005) t = 'off';
+      else if (pct === 0) t = 'holding still';
+      else t = 'moving ' + DIRS[i][u > 0 ? 1 : 0] + ' at ' + pct + ' % speed (' + (Math.abs(u) * sm.aspd).toFixed(1) + '°/s)';
+      $('as' + i).textContent = t;
+    }
+    const why = op === 'PASSIVE' ? 'Passive: the board tilts toward where you stand (level when nobody is on). '
+      : op === 'ACTIVE' ? 'Active: the board tilts toward the virtual disruption loads. '
+      : op === 'CALIBRATING' ? 'Calibrating: homing, then one slow circle at 3°. ' : '';
+    $('ahint').textContent = en
+      ? why + 'Speed command from the balance controller, after the speed limit: 100 % is full actuator speed (' + Math.round(sm.aspd) + '°/s in the simulator). 0 means holding still: the actuators lock in place.'
+      : 'Off in ' + op + ': the controller only drives the actuators while Calibrating, in Passive or in Active. The platform holds where it is.';
+  }
+
+  const DSTATE = [
+    'Off: disruptions only run in Active mode.',
+    'Measuring your body weight (about 2 s standing on the board)…',
+    'Paused: nobody on the board, paused, or a fault.',
+    'Resting until the next push.',
+    'Pushing.'];
+  function renderDisruption(d) {
+    const st = d.dist ? d.dist.st : 0;
+    let t = DSTATE[st] || '-';
+    if (d.dist && d.dist.bw > 0) t += '  Body weight ' + d.dist.bw.toFixed(1) + ' kg, pushes up to ' + d.dist.max.toFixed(1) + ' %.';
+    $('dstate').textContent = t;
+    for (let i = 0; i < 4; i++) {
+      const v = d.off[i];
+      $('dc' + i).textContent = (v > 0.005 ? '+' : '') + (Math.abs(v) < 0.005 ? '0.0' : v.toFixed(2)) + ' %';
+    }
+  }
+
+  function connect() {
+    const ws = new WebSocket('ws://' + location.host + '/ws');
+    ws.onopen = () => { $('sock').textContent = 'live'; $('sock').className = ''; };
+    ws.onclose = () => { $('sock').textContent = 'reconnecting…'; $('sock').className = 'off'; setTimeout(connect, 1000); };
+    ws.onmessage = (e) => { try { render(JSON.parse(e.data)); } catch (err) { /* bad frame */ } };
+  }
+  updateButtons();   // all disabled until the board reports its state
+  connect();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PIVOT debug</title>
+<style>
+  :root { --bg:#111418; --panel:#1b2027; --text:#e6e9ee; --muted:#8b95a3; --accent:#4fb3ff; --warn:#ffb347; --bad:#ff5c5c; --ok:#5cd67a; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.4 system-ui,sans-serif; }
+  header { padding:10px 16px; display:flex; gap:16px; flex-wrap:wrap; align-items:center; background:var(--panel); }
+  header b { font-size:16px; }
+  .pill { padding:2px 8px; border-radius:10px; background:#2a313b; }
+  main { display:grid; grid-template-columns:minmax(280px,420px) 1fr; gap:16px; padding:16px; }
+  @media (max-width:760px) { main { grid-template-columns:1fr; } }
+  section { background:var(--panel); border-radius:8px; padding:12px; }
+  h2 { margin:0 0 8px; font-size:13px; color:var(--muted); font-weight:600; text-transform:uppercase; letter-spacing:.04em; }
+  canvas { width:100%; aspect-ratio:1; display:block; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  td { padding:3px 4px; border-bottom:1px solid #262c35; }
+  td:first-child { color:var(--muted); }
+  .bars { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; align-items:end; height:120px; }
+  .bar { background:var(--accent); border-radius:3px 3px 0 0; min-height:2px; }
+  .barlbl { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; text-align:center; color:var(--muted); font-size:12px; }
+  #conn.off { color:var(--bad); }
+  header a { color:var(--accent); margin-left:auto; }
+  #modes { grid-column:1 / -1; display:grid; gap:10px; }
+  .btns { display:flex; flex-wrap:wrap; gap:8px; }
+  .btns button { font:inherit; font-weight:600; padding:8px 14px; border-radius:6px; border:1px solid #2f3742; background:#232a33; color:var(--text); cursor:pointer; }
+  .btns button:disabled { opacity:.35; cursor:default; }
+  .btns button:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  .btns button.go { border-color:var(--accent); }
+  .btns button.hot { border-color:var(--warn); color:var(--warn); }
+  .btns button.arm { background:var(--warn); color:#111; border-color:var(--warn); }
+  .btns button.stop { background:var(--bad); border-color:var(--bad); color:#fff; }
+  .btns .sep { width:1px; background:#2f3742; margin:0 4px; }
+  #cmdmsg { min-height:1.4em; color:var(--muted); font-size:13px; }
+  #cmdmsg.ok { color:var(--ok); } #cmdmsg.bad { color:var(--bad); }
+  .wide { grid-column:1 / -1; }
+  .duo { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  @media (max-width:760px) { .duo { grid-template-columns:1fr; } }
+  canvas.chart { aspect-ratio:auto; height:150px; }
+  canvas.chart.small { height:90px; }
+  .legend { display:flex; flex-wrap:wrap; gap:4px 14px; font-size:12px; color:var(--muted); margin:4px 0 8px; }
+  .legend i { display:inline-block; width:14px; height:3px; border-radius:2px; vertical-align:middle; margin-right:5px; }
+  .legend i.dash { background:repeating-linear-gradient(90deg, currentColor 0 4px, transparent 4px 7px) !important; }
+  th { text-align:right; font-weight:600; color:var(--muted); padding:3px 4px; border-bottom:1px solid #262c35; }
+  th:first-child { text-align:left; }
+  td.n { text-align:right; }
+  .note { color:var(--muted); font-size:12px; margin:6px 0 0; }
+  .tag { font-size:11px; font-weight:700; padding:1px 7px; border-radius:9px; margin-left:8px; vertical-align:middle; letter-spacing:0; text-transform:none; }
+  .tag.on { background:var(--ok); color:#111; } .tag.off { background:#2a313b; color:var(--muted); }
+  .tag.simtag { background:var(--warn); color:#111; }
+  .ctl { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px 20px; align-items:center; }
+  .ctl label { display:flex; gap:8px; align-items:center; }
+  .ctl input[type=range] { flex:1; accent-color:var(--accent); }
+  .ctl input[type=number] { width:70px; font:inherit; background:#232a33; color:var(--text); border:1px solid #2f3742; border-radius:5px; padding:3px 6px; }
+  .ctl output { min-width:52px; text-align:right; font-variant-numeric:tabular-nums; color:var(--muted); }
+  .ctl input[type=checkbox] { width:16px; height:16px; accent-color:var(--accent); }
+  #estop { font:inherit; font-weight:700; padding:8px 14px; border-radius:6px; border:2px solid var(--bad); background:transparent; color:var(--bad); cursor:pointer; }
+  #estop.held { background:var(--bad); color:#fff; }
+  .acts { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:12px; }
+  .act { border:1px solid #2f3742; border-radius:8px; padding:10px; }
+  .act h3 { margin:0 0 2px; font-size:15px; }
+  .act .pins { color:var(--muted); font-size:12px; margin-bottom:8px; }
+  .jog { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin:8px 0; }
+  .jog button { font:inherit; font-size:22px; font-weight:700; padding:14px 0; border-radius:8px; border:1px solid var(--accent);
+    background:#232a33; color:var(--text); cursor:pointer; touch-action:none; user-select:none; -webkit-user-select:none; }
+  .jog button.on { background:var(--accent); color:#111; }
+  .jog button:disabled { opacity:.35; cursor:default; border-color:#2f3742; }
+  .jog button:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  .kv { display:grid; grid-template-columns:auto 1fr; gap:2px 12px; font-variant-numeric:tabular-nums; font-size:13px; }
+  .kv span:nth-child(odd) { color:var(--muted); }
+  .bad { color:var(--bad); } .okc { color:var(--ok); } .warnc { color:var(--warn); }
+  pre.cfg { background:#0d1014; border:1px solid #2f3742; border-radius:6px; padding:8px 10px; margin:6px 0; font-size:12px; overflow-x:auto; white-space:pre; }
+  .row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:8px 0; }
+  .row button, .small-btn { font:inherit; padding:6px 12px; border-radius:6px; border:1px solid #2f3742; background:#232a33; color:var(--text); cursor:pointer; }
+  .row button:disabled { opacity:.35; cursor:default; }
+  #jogmsg { min-height:1.4em; font-size:13px; }
+</style>
+</head>
+<body>
+<header>
+  <b>PIVOT debug</b><span id="simbadge" class="tag simtag" hidden>SIMULATED PERIPHERALS</span>
+  <span>op <span class="pill" id="op">-</span></span>
+  <span>conn <span class="pill" id="cn">-</span></span>
+  <span id="conn" class="off">socket closed</span>
+  <a id="simlink" href="/sim" hidden>Step on the board</a>
+  <a id="otalink" href="/ota" hidden>Firmware update</a>
+</header>
+<main>
+  <section id="modes" hidden>
+    <h2>Mode</h2>
+    <div class="btns">
+      <button data-c="calibrate" data-in="IDLE READY" class="go">Calibrate</button>
+      <button data-c="passive" data-in="READY" class="go">Passive</button>
+      <button data-c="active" data-in="READY" class="hot">Active</button>
+      <span class="sep"></span>
+      <button data-c="pause" data-in="PASSIVE ACTIVE">Pause</button>
+      <button data-c="resume" data-in="PAUSED">Resume</button>
+      <button data-c="stop" data-in="PASSIVE ACTIVE PAUSED CALIBRATING" class="stop">Stop</button>
+      <span class="sep"></span>
+      <button data-c="clear_fault" data-in="FAULT">Clear fault</button>
+      <button data-c="maint_on" data-in="IDLE">Enter maintenance</button>
+      <button data-c="maint_off" data-in="MAINTENANCE">Exit maintenance</button>
+    </div>
+    <div id="cmdmsg">Buttons follow the board's state machine; ones that don't apply in the current state are greyed out.</div>
+  </section>
+  <section id="hwsec" class="wide" hidden>
+    <h2>Hardware bring-up: actuators</h2>
+    <div class="row">
+      <label>Jog speed <input type="range" id="jogspd" min="10" max="100" step="5" value="30"> <output id="o_jogspd">30 %</output></label>
+      <span class="note" id="o_jogv"></span>
+      <button type="button" id="zero" title="Take the current positions as the centre (count 0)">Set centre here</button>
+    </div>
+    <div id="jogmsg"></div>
+    <div class="acts">
+      <div class="act">
+        <h3>Actuator 1 <span class="tag off" id="map0">-</span></h3>
+        <div class="pins">RPWM D25 · LPWM D26 · EN D27 · encoder A D18 / B D19</div>
+        <div class="jog"><button type="button" data-ch="0" data-dir="-1" aria-label="Actuator 1 minus">−</button><button type="button" data-ch="0" data-dir="1" aria-label="Actuator 1 plus">+</button></div>
+        <div class="kv"><span>position</span><span id="ac0">-</span><span>drive</span><span id="av0">-</span></div>
+      </div>
+      <div class="act">
+        <h3>Actuator 2 <span class="tag off" id="map1">-</span></h3>
+        <div class="pins">RPWM D32 · LPWM D33 · EN D14 · encoder A D34 / B D35</div>
+        <div class="jog"><button type="button" data-ch="1" data-dir="-1" aria-label="Actuator 2 minus">−</button><button type="button" data-ch="1" data-dir="1" aria-label="Actuator 2 plus">+</button></div>
+        <div class="kv"><span>position</span><span id="ac1">-</span><span>drive</span><span id="av1">-</span></div>
+      </div>
+      <div class="act">
+        <h3>Identification</h3>
+        <div class="kv">
+          <span>state</span><span id="actstate">-</span>
+          <span>roll / pitch</span><span id="hw_tilt">-</span>
+          <span>actuator 1</span><span id="id0">not tested</span>
+          <span>actuator 2</span><span id="id1">not tested</span>
+        </div>
+        <p class="note">Hold + on each actuator for about a second (platform empty). The page compares the encoder and the IMU before and after and works out the mapping. Check the IMU first (panel below).</p>
+      </div>
+    </div>
+    <div id="cfgbox" hidden>
+      <p class="note" id="cfgnote"></p>
+      <pre class="cfg" id="cfgtext"></pre>
+      <button type="button" class="small-btn" id="cfgcopy">Copy</button>
+    </div>
+  </section>
+  <section id="imusec" class="wide" hidden>
+    <h2>Hardware bring-up: IMU <span class="tag off" id="imutag">-</span></h2>
+    <div class="duo">
+      <div>
+        <table>
+          <tr><th></th><th>x (front)</th><th>y (right)</th><th>z (down)</th></tr>
+          <tr><td>accel m/s²</td><td class="n" id="ia0">-</td><td class="n" id="ia1">-</td><td class="n" id="ia2">-</td></tr>
+          <tr><td>gyro °/s</td><td class="n" id="ig0">-</td><td class="n" id="ig1">-</td><td class="n" id="ig2">-</td></tr>
+          <tr><td id="imlbl">mag µT</td><td class="n" id="im0">-</td><td class="n" id="im1">-</td><td class="n" id="im2">-</td></tr>
+        </table>
+        <p class="note" id="imucheck"></p>
+      </div>
+      <div>
+        <p class="note"><b>Axis check</b> (values as the AHRS gets them, body frame):<br>
+          flat and still → accel ≈ (0, 0, +9.8)<br>
+          lift the FRONT edge → pitch +, accel x goes negative, gyro y + while moving<br>
+          press the RIGHT side down → roll +, accel y goes positive, gyro x + while moving<br>
+          turn clockwise seen from above → gyro z + while turning<br>
+          If one is wrong, change IMU_BODY_FROM_CHIP in build_config.h (guide).</p>
+      </div>
+    </div>
+    <div id="magsec">
+      <h2 style="margin-top:12px">Magnetometer calibration</h2>
+      <div class="row">
+        <button type="button" id="magstart">Start</button>
+        <button type="button" id="magstop" disabled>Stop</button>
+        <span class="note" id="magstat">Raw chip-frame field, before calibration.</span>
+      </div>
+      <pre class="cfg" id="magtext" hidden></pre>
+      <p class="note">Start, then slowly turn the IMU (ideally the whole assembled board) through every orientation: each axis pointing up and down. Stop, paste the constants into build_config.h and set IMU_USE_MAG 1. Only worth it if you need heading; roll and pitch do not need the magnetometer.</p>
+    </div>
+  </section>
+  <section id="simsec" class="wide" hidden>
+    <h2>Simulator</h2>
+    <div class="ctl">
+      <label><input type="checkbox" id="s_person"> Person on the board</label>
+      <label>Weight <input type="number" id="s_mass" min="0" max="200" step="1"> kg</label>
+      <label><input type="checkbox" id="s_sway"> Natural sway</label>
+      <label>Lean L/R <input type="range" id="s_x" min="-150" max="150" step="5"><output id="o_x"></output></label>
+      <label>Lean back/front <input type="range" id="s_y" min="-150" max="150" step="5"><output id="o_y"></output></label>
+      <label>Actuator speed <input type="range" id="s_rate" min="2" max="60" step="1"><output id="o_rate"></output></label>
+      <div><button id="estop" type="button">Press E-stop</button></div>
+    </div>
+    <table style="margin-top:10px">
+      <tr><td>True tilt roll / pitch</td><td id="t_tilt">-</td></tr>
+      <tr><td>Actuator command roll / pitch</td><td id="t_act">-</td></tr>
+      <tr><td>True CoP x / y</td><td id="t_cop">-</td></tr>
+    </table>
+    <p class="note">The real control loop, AHRS, ADRC, calibration and safety code run against a platform model. Run Calibrate with nobody on the board (it tares the load cells), then add the person and try Passive or Active.</p>
+  </section>
+  <section>
+    <h2>Attitude filter (AHRS)</h2>
+    <canvas class="chart" id="c_ahrs"></canvas>
+    <div class="legend" id="lg_ahrs"></div>
+    <table>
+      <tr><th></th><th>roll</th><th>pitch</th><th>yaw</th></tr>
+      <tr><td>angle</td><td class="n" id="a_e0">-</td><td class="n" id="a_e1">-</td><td class="n" id="a_e2">-</td></tr>
+      <tr><td>rate</td><td class="n" id="a_w0">-</td><td class="n" id="a_w1">-</td><td class="n" id="a_w2">-</td></tr>
+    </table>
+    <p class="note">Filter output before the calibrated level offsets. Rates are bias-corrected body rates (x, y, z).</p>
+  </section>
+  <section>
+    <h2>Balance controller (ADRC) <span class="tag off" id="adrc_en">idle</span></h2>
+    <div class="duo">
+      <div><canvas class="chart" id="c_roll"></canvas></div>
+      <div><canvas class="chart" id="c_pitch"></canvas></div>
+    </div>
+    <div class="legend" id="lg_adrc"></div>
+    <canvas class="chart small" id="c_u"></canvas>
+    <div class="legend" id="lg_u"></div>
+    <table>
+      <tr><th></th><th>roll</th><th>pitch</th></tr>
+      <tr><td>setpoint r</td><td class="n" id="d_r0">-</td><td class="n" id="d_r1">-</td></tr>
+      <tr><td>measured y</td><td class="n" id="d_y0">-</td><td class="n" id="d_y1">-</td></tr>
+      <tr><td>ESO estimate x1</td><td class="n" id="d_x10">-</td><td class="n" id="d_x11">-</td></tr>
+      <tr><td>disturbance x2</td><td class="n" id="d_x20">-</td><td class="n" id="d_x21">-</td></tr>
+      <tr><td>command u</td><td class="n" id="d_u0">-</td><td class="n" id="d_u1">-</td></tr>
+    </table>
+    <p class="note" id="adrc_note">Runs only while the actuators are allowed to move (Calibrating, Passive, Active). Otherwise its observer is held at the measured angle.</p>
+  </section>
+  <section>
+    <h2>Stability (CoP, top view)</h2>
+    <canvas id="polar" width="400" height="400"></canvas>
+    <table>
+      <tr><td>Sway area (95% ellipse, 10 s)</td><td id="area">-</td></tr>
+      <tr><td>Sway speed (10 s)</td><td id="speed">-</td></tr>
+      <tr><td>CoP x / y</td><td id="cop">-</td></tr>
+    </table>
+  </section>
+  <section>
+    <h2>Load cells (kg)</h2>
+    <div class="bars"><div class="bar" id="b0"></div><div class="bar" id="b1"></div><div class="bar" id="b2"></div><div class="bar" id="b3"></div></div>
+    <div class="barlbl"><span id="l0">FL</span><span id="l1">FR</span><span id="l2">BL</span><span id="l3">BR</span></div>
+    <h2 style="margin-top:16px">Status</h2>
+    <table id="tbl"></table>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
