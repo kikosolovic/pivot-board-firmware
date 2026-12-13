@@ -23,7 +23,8 @@ namespace bench_io {
 
 // Jog targets: physical channels (unmapped) or tilt axes (through the
 // ACT_ROLL_CHANNEL / ACT_*_DIR mapping, to check it).
-enum JogTarget : uint8_t { kJogAct1 = 0, kJogAct2 = 1, kJogRoll = 2, kJogPitch = 3 };
+// kJogFollow: the platform tilts toward the load (CoP); v = speed, kept alive like a jog.
+enum JogTarget : uint8_t { kJogAct1 = 0, kJogAct2 = 1, kJogRoll = 2, kJogPitch = 3, kJogFollow = 4 };
 
 enum Cmd : uint8_t {
     kCmdStop = 0,      // stop jog and homing
@@ -45,6 +46,8 @@ void start();
 // press: id of the button press (0 = none). v = 0 with that id releases it, and any
 // keep-alive of the same press arriving later is ignored.
 void jog(JogTarget t, float v, uint32_t press);
+// Follow-load gain, deg of tilt per mm of CoP (clamped to 0..FOLLOW_GAIN_MAX_DEG_PER_MM).
+void setFollowGain(float deg_per_mm);
 // Returns false when the queue is full.
 bool command(Cmd c, int arg_i = 0, float arg_f = 0.0F);
 // JSON status + samples newer than since_seq. Returns the length (0 if it did not fit).

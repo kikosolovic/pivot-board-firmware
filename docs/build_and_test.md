@@ -4,7 +4,7 @@
 
 | Env | Purpose | Notable flags |
 |---|---|---|
-| `release` (default) | Real board: ICM-20948 + IBT-2 drivers, web page with mode buttons, jog and bring-up tools | `PIVOT_WEB_DEBUG_FORCED=1`, `PIVOT_WEB_CONTROL=1`, `PIVOT_LOG_LEVEL=3` (info). Bring-up: [hardware_bringup.md](hardware_bringup.md) |
+| `release` (default) | Real board: BNO08x IMU + DFR0601 drivers, web page with mode buttons, jog and bring-up tools | `PIVOT_WEB_DEBUG_FORCED=1`, `PIVOT_WEB_CONTROL=1`, `PIVOT_LOG_LEVEL=3` (info). Bring-up: [hardware_bringup.md](hardware_bringup.md) |
 | `web` | Same as `release` (kept for old scripts) | |
 | `sim` | Simulated peripherals | `env:web` + `PIVOT_SIM=1`, see [simulator.md](simulator.md). Never on a real board |
 | `debug` | Development | `PIVOT_WEB_DEBUG_FORCED=1`, `PIVOT_LOG_LEVEL=4`, `build_type = debug` |

@@ -21,11 +21,20 @@ void AttitudeEstimator::reset() {
     memset(&pivot_ahrs_DW, 0, sizeof(pivot_ahrs_DW));  // F_not_empty = false -> re-init on next step
 }
 
+void AttitudeEstimator::applyPeriod() const {
+    if ((period_s_ > 0.0F) && (pivot_ahrs_DW.F.isInitialized == 1)) {
+        pivot_ahrs_DW.F.pSensorPeriod = period_s_;
+        pivot_ahrs_DW.F.pKalmanPeriod = period_s_;
+    }
+}
+
 Attitude AttitudeEstimator::step(const ImuReading& imu) {
     memcpy(pivot_ahrs_U.accel, imu.accel, sizeof(pivot_ahrs_U.accel));
     memcpy(pivot_ahrs_U.gyro, imu.gyro, sizeof(pivot_ahrs_U.gyro));
     memcpy(pivot_ahrs_U.mag, imu.mag, sizeof(pivot_ahrs_U.mag));
-    pivot_ahrs_step();
+    applyPeriod();       // before: every step after the first
+    pivot_ahrs_step();   // the first step after a reset initialises inside, so it alone uses 5 ms (negligible)
+    applyPeriod();       // after: right after that init
     Attitude a{};
     a.roll_rad = pivot_ahrs_Y.euler[0];
     a.pitch_rad = pivot_ahrs_Y.euler[1];

@@ -177,8 +177,19 @@ public:
     void zeroHere() override {
         for (uint8_t ch = 0U; ch < 2U; ++ch) { offset_[ch] = rawCounts(ch); }
         homed_ = true;
+        limits_set_ = false;   // limits are relative to the old zero
         LOGI(TAG, "centre set by hand: counts zeroed");
     }
+    void setLimits(const int32_t min[2], const int32_t max[2]) override {
+        for (uint8_t ch = 0U; ch < 2U; ++ch) {
+            lim_min_[ch] = min[ch];
+            lim_max_[ch] = max[ch];
+        }
+        limits_set_ = true;
+        LOGI(TAG, "encoder limits: actuator 1 %ld..%ld, actuator 2 %ld..%ld", static_cast<long>(min[0]),
+             static_cast<long>(max[0]), static_cast<long>(min[1]), static_cast<long>(max[1]));
+    }
+    void clearLimits() override { limits_set_ = false; }
 
     // Homing, both actuators in parallel: drive to the "-" end stop (no counts for
     // ACT_HOME_STILL_MS), then forward half a stroke; that position becomes count 0.
@@ -188,6 +199,7 @@ public:
         if (!home_running_ || ((now - last_home_call_ms_) > kHomeRestartMs)) {
             home_running_ = true;
             homed_ = false;
+            limits_set_ = false;
             home_start_ms_ = now;
             for (uint8_t ch = 0U; ch < 2U; ++ch) {
                 phase_[ch] = Phase::kToStop;
@@ -354,9 +366,9 @@ private:
         if (fault_ != kActOk) { v = 0.0F; }
         if (homed_) {   // soft limits only mean something once the centre is known
             const int32_t c = counts(ch);
-            if (((v > 0.0F) && (c >= ACT_SOFT_LIMIT_COUNTS)) || ((v < 0.0F) && (c <= -ACT_SOFT_LIMIT_COUNTS))) {
-                v = 0.0F;
-            }
+            const int32_t hi = limits_set_ ? lim_max_[ch] : ACT_SOFT_LIMIT_COUNTS;
+            const int32_t lo = limits_set_ ? lim_min_[ch] : -ACT_SOFT_LIMIT_COUNTS;
+            if (((v > 0.0F) && (c >= hi)) || ((v < 0.0F) && (c <= lo))) { v = 0.0F; }
         }
         // Reversal: stop and coast ACT_REVERSE_DEAD_MS before driving the other way.
         int8_t sgn = (v > 0.0F) ? 1 : ((v < 0.0F) ? -1 : 0);
@@ -407,8 +419,9 @@ private:
 
     // DFR0601: + -> INA 1, INB 0; - -> INA 0, INB 1; PWM = duty. 0 -> PWM 0 and both
     // low (brake; the actuator is self-locking anyway).
-    void setVolts(uint8_t ch, float v) {
+    void setVolts(uint8_t ch, float v_cmd) {
         const ChannelPins& p = kPins[ch];
+        const float v = static_cast<float>(ACT_MOTOR_SIGN[ch]) * v_cmd;   // pin polarity
         const uint32_t duty = dutyOf(v);
         if ((v == 0.0F) || (duty == 0U) || ((v < 0.0F) && (p.b < 0))) {
             ledcWrite(p.pwm, 0U);
@@ -425,7 +438,7 @@ private:
             digitalWrite(p.b, HIGH);
         }
         ledcWrite(p.pwm, duty);
-        volts_[ch] = v;
+        volts_[ch] = v_cmd;
     }
 #else
     static bool initOutputs(const ChannelPins& p) {
@@ -439,8 +452,9 @@ private:
 
     // IBT-2: + -> RPWM = duty, LPWM = 0; - -> the other way; 0 -> EN low (coast:
     // both half-bridges off; the actuator is self-locking).
-    void setVolts(uint8_t ch, float v) {
+    void setVolts(uint8_t ch, float v_cmd) {
         const ChannelPins& p = kPins[ch];
+        const float v = static_cast<float>(ACT_MOTOR_SIGN[ch]) * v_cmd;   // pin polarity
         const uint32_t duty = dutyOf(v);
         if ((v == 0.0F) || (duty == 0U)) {
             digitalWrite(p.pwm, LOW);
@@ -457,7 +471,7 @@ private:
             ledcWrite(p.b, duty);
         }
         digitalWrite(p.pwm, HIGH);
-        volts_[ch] = v;
+        volts_[ch] = v_cmd;
     }
 #endif
 
@@ -472,6 +486,9 @@ private:
     uint32_t moved_ms_[2] = {0U, 0U};
     uint8_t fault_ = kActOk;
     bool stall_check_ = true;
+    bool limits_set_ = false;
+    int32_t lim_min_[2] = {0, 0};
+    int32_t lim_max_[2] = {0, 0};
     std::atomic<uint32_t> last_touch_ms_{0U};
     // Homing
     bool homed_ = false;

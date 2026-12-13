@@ -175,7 +175,7 @@ flowchart TB
 | `src/app/` | State machines, command parsing/dedupe, event payload builders, inter-core plumbing |
 | `src/control/` | Control task, AHRS wrapper, balance algorithm interface + ADRC adapter, disruption generator, safety monitor, CoP |
 | `src/calibration/` | Calibration sequencer (tare, IMU level, homing hook, 360° sweep, checks) |
-| `src/hal/` | Load cells (NAU7802 via TCA9548A), ICM-20948 IMU, IBT-2 actuators (PWM, PCNT encoders, homing, limits) + speed-limited output stage, E-stop |
+| `src/hal/` | Load cells (NAU7802 via TCA9548A), BNO08x IMU, IBT-2 actuators (PWM, PCNT encoders, homing, limits) + speed-limited output stage, E-stop |
 | `src/net/` | Net task, Wi-Fi, BLE provisioning, gateway TCP client, UDP live sender, OTA, board clock, transport interface |
 | `src/protocol/` | Wire structs and constants, streaming frame parser |
 | `src/telemetry/` | Sample helpers, packet codec (header + samples + HMAC tag), ring buffer, event buffer |

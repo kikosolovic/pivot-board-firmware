@@ -247,7 +247,7 @@ Notes:
 | Page says "page missing" | The filesystem image wasn't flashed: run **Upload Filesystem Image** (`-t uploadfs`). |
 | Upload fails, no COM port | Use a data cable, install the CP210x/CH340 driver, close any open serial monitor, hold **BOOT** during upload. |
 | Board keeps rebooting into Bluetooth | It can't reach its saved Wi-Fi. Turn the hotspot back on, or provision it with the new network. |
-| I2C devices missing on the page | Check wiring against [docs/hardware_bringup.md](docs/hardware_bringup.md), then **Re-initialise sensors**. Expected scan: `bus: 70`, `ch0: 2A`, `ch1: 2A 69`, `ch2: 2A`, `ch3: 2A`. |
+| I2C devices missing on the page | Check wiring against [docs/hardware_bringup.md](docs/hardware_bringup.md), then **Re-initialise sensors**. Expected scan: `bus: 70`, `ch0: 2A`, `ch1: 2A`, `ch2: 2A`, `ch3: 2A`, `ch4: 4A`. |
 
 ## 10. Quick reference
 

@@ -62,6 +62,12 @@ public:
     // Stall detection on/off (bench testing without working encoders). Default on.
     virtual void setStallCheck(bool /*on*/) {}
     virtual bool stallCheck() const { return true; }
+    // Encoder limits per physical channel (counts, after zeroHere()), measured by the
+    // bench homing sequence. While set, every drive is checked against them: a move
+    // further out than min/max is refused, a move back inwards is allowed. They
+    // replace the symmetric ACT_SOFT_LIMIT_COUNTS. clearLimits() goes back to those.
+    virtual void setLimits(const int32_t /*min*/[2], const int32_t /*max*/[2]) {}
+    virtual void clearLimits() {}
 };
 
 class StubActuators final : public IActuators {

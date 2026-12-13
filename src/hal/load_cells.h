@@ -23,10 +23,17 @@ public:
     // Blocking init of all cells (boot / self-test only). Returns the mask of
     // cells that came up; all four (0x0F) is required to pass self-test.
     uint8_t begin();
+    // Re-initialise one cell (0..3), leaving the others running. Returns the new mask.
+    // Takes tens of ms, so a caller that shares the bus can do one cell at a time.
+    uint8_t beginCell(uint8_t i);
+    uint8_t okMask() const { return ok_mask_; }
+    uint32_t lastConversionMs(uint8_t i) const { return (i < 4U) ? last_ms_[i] : 0U; }
 
     void setCalibration(const float tare[4], const float scale[4]);
 
-    void poll(uint32_t now_ms, LoadCellReading* out);
+    // read_mask: which cells to read this call (bit i = cell i); the others keep their
+    // last value (and age toward LOAD_CELL_TIMEOUT_MS). Default: all four.
+    void poll(uint32_t now_ms, LoadCellReading* out, uint8_t read_mask = 0x0FU);
 
 private:
     bool selectChannel(uint8_t ch);

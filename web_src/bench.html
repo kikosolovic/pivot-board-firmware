@@ -54,6 +54,7 @@
   .legend i { display: inline-block; width: 10px; height: 3px; margin-right: 4px; vertical-align: middle; }
   .charts { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); }
   .tilt { display: flex; gap: 24px; }
+  button:disabled { opacity: .4; cursor: not-allowed; }
 </style>
 </head>
 <body>
@@ -77,14 +78,29 @@
       <div class="num" id="c1">–</div><div class="mut" id="d1"></div></div>
   </div>
   <div class="row">
-    <button id="home">Home</button><button id="zero">Set centre here</button><button id="clear">Clear fault</button>
+    Max tilt <input type="number" id="hmax" min="0.5" max="10" step="0.5" value="3" style="width:64px"> °
+    <button id="home">Home</button><button id="clear">Clear fault</button>
     <span id="hstat" class="mut"></span>
   </div>
+  <div class="row">
+    <button id="follow">Follow load: off</button>
+    Gain <input type="number" id="fgain" min="0" max="0.2" step="0.005" value="0.02" style="width:72px"> °/mm
+    <span id="fstat" class="mut"></span>
+  </div>
+  <div class="row mut" id="loopst"></div>
   <div class="row"><label><input type="checkbox" id="stall" checked> Stall detection</label>
     <span class="mut">(off = test without working encoders; nothing then stops an actuator at its end stop)</span></div>
   <div class="row mut" id="encpins"></div>
   <div class="mut">Hold a button to move; release to stop. Keys: 1/Q actuator 1 +/−, 2/W actuator 2 +/−, Esc stops.
-    Home drives both to the “−” end stops, then half a stroke out (= 0 counts).</div>
+    <b>Homing:</b> level the platform with the actuator 1/2 buttons, set the max tilt, press Home and keep clear.
+    It zeroes the load cells, the IMU and the encoders, tilts left/right and up/down until the IMU reads ± max tilt
+    (those encoder counts become the limits) and returns to the centre, at the speed above.
+    Needs the IMU. Until homed only the actuator 1/2 buttons move; once homed nothing moves past the limits.
+    STOP aborts it (not homed).
+    <b>Follow load:</b> (needs homed) the platform tilts toward the side with the most load, like the release passive mode
+    without disturbances: tilt = gain × centre of pressure, at most the homed max tilt, level under 4 kg, held by the release
+    ADRC on the release AHRS tilt; the speed slider caps the ADRC output.
+    It stays on until you press it again, STOP, Esc or switch away from this tab.</div>
 </section>
 
 <section>
@@ -98,20 +114,20 @@
     <pre id="cfgtext"></pre>
     <button id="cfgcopy">Copy</button>
   </div>
-  <h2 style="margin-top:14px">Tilt by axis <small>checks the mapping in this firmware</small></h2>
+  <h2 style="margin-top:14px">Tilt by axis <small>checks the mapping in this firmware · needs homed</small></h2>
   <div class="row">
-    Roll <button data-jog="2" data-dir="-1">− left down</button><button data-jog="2" data-dir="1">+ right down</button>
+    Roll <button data-jog="2" data-dir="-1">− up</button><button data-jog="2" data-dir="1">+ down</button>
   </div>
   <div class="row">
-    Pitch <button data-jog="3" data-dir="-1">− front down</button><button data-jog="3" data-dir="1">+ front up</button>
+    Pitch <button data-jog="3" data-dir="-1">− right</button><button data-jog="3" data-dir="1">+ left</button>
   </div>
 </section>
 
 <section>
   <h2>IMU <small id="imuname"></small></h2>
   <div class="tilt">
-    <div><div class="mut">Roll (+ right down)</div><div class="num" id="roll">–</div></div>
-    <div><div class="mut">Pitch (+ front up)</div><div class="num" id="pitch">–</div></div>
+    <div><div class="mut">Roll (+ down, − up) · AHRS</div><div class="num" id="roll">–</div><div class="mut" id="racc"></div></div>
+    <div><div class="mut">Pitch (+ left, − right) · AHRS</div><div class="num" id="pitch">–</div><div class="mut" id="pacc"></div></div>
   </div>
   <table style="margin-top:8px">
     <tr><th></th><th>x (front)</th><th>y (right)</th><th>z (down)</th></tr>
@@ -120,9 +136,9 @@
     <tr id="magrow"><td>mag µT <span class="mut">(chip axes, raw)</span></td><td id="mx"></td><td id="my"></td><td id="mz"></td></tr>
   </table>
   <div class="row"><button id="level">Set level here</button><span class="mut" id="imuinfo"></span></div>
-  <div class="mut">Axis check (platform level, z ≈ +9.8): lift the <b>front</b> → pitch goes <b>+</b>;
-    lower the <b>right</b> side → roll goes <b>+</b>. If not, change <code>IMU_BODY_FROM_CHIP</code> in build_config.h.
-    Gyro check: tilting the front up gives a <b>+</b> y rate, lowering the right side a <b>+</b> x rate.
+  <div class="mut">Axis check (platform level, z ≈ +9.8): tilt it <b>down</b> → roll goes <b>+</b>, <b>up</b> → roll <b>−</b>;
+    tilt it <b>left</b> → pitch goes <b>+</b>, <b>right</b> → pitch <b>−</b>. If not, change <code>IMU_BODY_FROM_CHIP</code> in build_config.h.
+    Gyro check: tilting down gives a <b>+</b> x rate, tilting left a <b>+</b> y rate.
     Tilt = gyro short term + gravity long term (<code>IMU_TILT_TAU_S</code>).</div>
 </section>
 
@@ -159,7 +175,7 @@
 <section class="wide">
   <h2>I2C bus</h2>
   <div class="row"><button id="scan">Scan</button><button id="reinit">Re-initialise sensors</button>
-    <span class="mut">Expected: 70 (mux) on the bus; 2A (NAU7802) on channels 0–3; 69 (ICM-20948, 68 if AD0 low) on the IMU channel (its magnetometer is on the IMU's own internal bus, not visible here).</span></div>
+    <span class="mut">Expected: 70 (mux) on the bus; 2A (NAU7802) on channels 0–3; 4A (BNO08x IMU, 4B if ADR high) on the IMU channel (channel 4).</span></div>
   <div class="row" style="font-size:16px">Live line levels: <span id="i2clive">–</span></div>
   <div class="mut">An idle bus reads SDA 1, SCL 1. Watch these while unplugging: the line turns 1 as soon as the part pulling it low is disconnected.</div>
   <pre id="scanout">–</pre>
@@ -279,7 +295,41 @@ function render(d) {
     $('d' + ch).textContent = (a.c[ch] * cfg.mmpc).toFixed(1) + ' mm from centre · ' + a.v[ch].toFixed(1) + ' V' +
       (cfg.rev[ch] ? '' : ' · no reverse pin');
   }
-  let hs = a.hm ? '<span class="warn">homing…</span>' : (a.h ? '<span class="ok">homed</span>' : '<span class="warn">not homed (soft limits off)</span>');
+  let hs = a.ha ? '<span class="warn">homing: ' + a.hs + '…</span>'
+    : (a.hd ? '<span class="ok">homed</span> · limits roll ' + a.hl[0][0] + '…' + a.hl[0][1] + ', pitch ' + a.hl[1][0] + '…' + a.hl[1][1] +
+      ' counts (±' + a.hmax + '°)'
+      : '<span class="warn">not homed</span>: level it with actuator 1/2, then Home');
+  $('home').disabled = !!a.ha;
+  document.querySelectorAll('[data-jog="2"],[data-jog="3"]').forEach((b) => { b.disabled = !a.hd || !!a.ha; });
+  document.querySelectorAll('[data-jog="0"],[data-jog="1"]').forEach((b) => { b.disabled = !!a.ha; });
+  // control loop timing (target 100 Hz = 10000 µs per tick)
+  if (d.loop) {
+    const L = d.loop;
+    $('loopst').innerHTML = 'Control loop: <b class="' + (L.hz >= 99 ? 'ok' : 'bad') + '">' + L.hz + ' Hz</b> (target 100), work ' +
+      L.work + ' µs, longest ' + L.max + ' µs (budget 10000) · AHRS ' + (L.ahrs ? '<b class="ok">on</b>' : '<b class="bad">waiting for IMU</b>') +
+      ' · I2C task ' + L.shz + ' passes/s: IMU ' + L.imu + ' µs, 2 load cells ' + L.lc + ' µs · IMU ' + d.imu.hz + ' samples/s' +
+      (L.gaps !== undefined ? ' · IMU gaps since boot <b class="' + (L.gaps ? 'bad' : 'ok') + '">' + L.gaps + '</b> (longest last 1 s: ' + L.gapmax +
+        ' ms), BNO08x self-resets <b class="' + (L.rst ? 'bad' : 'ok') + '">' + L.rst + '</b>, reports ' + L.rep + '/s, ' + L.ppp +
+        ' packets per read' : '');
+  }
+  // follow load
+  const fl = a.fl, folOn = !!followTimer;
+  $('follow').disabled = (!a.hd || !!a.ha) && !folOn;
+  if (folOn && (!a.hd || a.ha)) followOff();
+  if (document.activeElement !== $('fgain') && !$('fgain').dataset.init) { $('fgain').value = fl.g; $('fgain').dataset.init = 1; }
+  const side = (v, p, n) => Math.abs(v).toFixed(0) + ' mm ' + (v >= 0 ? p : n);
+  $('fstat').textContent = (fl.kg < fl.min ? 'load ' + fl.kg.toFixed(1) + ' kg (under ' + fl.min + ' kg: level)'
+    : 'load ' + fl.kg.toFixed(1) + ' kg · CoP ' + side(fl.x, 'right', 'left') + ', ' + side(fl.y, 'front', 'back')) +
+    ' → ' + (fl.t[0] >= 0 ? 'right' : 'left') + ' down ' + Math.abs(fl.t[0]).toFixed(2) + '°, ' +
+    (fl.t[1] >= 0 ? 'back' : 'front') + ' down ' + Math.abs(fl.t[1]).toFixed(2) + '°' +
+    (folOn ? ' · ADRC roll ' + fl.sp[0].toFixed(2) + '° u ' + fl.u[0].toFixed(2) + ', pitch ' + fl.sp[1].toFixed(2) + '° u ' + fl.u[1].toFixed(2) : ' (off)');
+  const deadCells = CELLS.filter((n, i) => !(d.lc.mask & (1 << i)) || !d.lc.cells[i].sps);
+  if (!d.lc.fresh || deadCells.length) {
+    $('fstat').innerHTML = '<span class="bad">holding still: load cell ' + (deadCells.join(', ') || '?') +
+      ' not reading (re-initialising automatically)</span>';
+  } else if (!a.hd) {
+    $('fstat').textContent = 'needs homed';
+  }
   if (a.f) hs += ' · <span class="bad">' + (FAULTS[a.f] || ('fault ' + a.f)) + '</span>';
   $('hstat').innerHTML = hs;
   if (document.activeElement !== $('stall')) $('stall').checked = !!a.sc;
@@ -292,6 +342,10 @@ function render(d) {
   $('imuname').textContent = m.name + ' @0x' + m.addr.toString(16).toUpperCase() + (m.mux >= 0 ? ', mux ch ' + m.mux : ', on the bus');
   $('roll').textContent = m.ok ? f(m.roll, 2) + '°' : '–';
   $('pitch').textContent = m.ok ? f(m.pitch, 2) + '°' : '–';
+  if (d.loop) {   // accelerometer-only angle: should match the AHRS when still (sign check)
+    $('racc').textContent = 'accel only ' + f(d.loop.racc, 2) + '°';
+    $('pacc').textContent = 'accel only ' + f(d.loop.pacc, 2) + '°';
+  }
   $('ax').textContent = f(m.a[0], 2); $('ay').textContent = f(m.a[1], 2); $('az').textContent = f(m.a[2], 2);
   $('gx').textContent = f(m.g[0], 1); $('gy').textContent = f(m.g[1], 1); $('gz').textContent = f(m.g[2], 1);
   $('magrow').hidden = !m.mok;
@@ -327,6 +381,7 @@ function showSpeed() {
 $('spd').oninput = showSpeed;
 let jogTimer = null, jogBtn = null, jogPress = 0;
 function jogStart(t, dir, btn) {
+  followOff();
   jogStop();
   jogBtn = btn || null; if (jogBtn) jogBtn.classList.add('held');
   jogPress = 1 + Math.floor(Math.random() * 4e9);   // id of this press
@@ -354,10 +409,27 @@ document.addEventListener('keydown', (e) => {
 document.addEventListener('keyup', (e) => { if (e.key === keyHeld) { keyHeld = null; jogStop(); } });
 window.addEventListener('blur', jogStop);
 document.addEventListener('visibilitychange', jogStop);
-function stopAll() { idRun = null; jogStop(); cmd('stop'); }
+// Follow load: a toggle, kept alive like a jog (the firmware stops it if the page goes quiet).
+let followTimer = null, followPress = 0;
+const fgain = () => Math.min(0.2, Math.max(0, Number($('fgain').value) || 0));
+function followOn() {
+  jogStop();
+  followPress = 1 + Math.floor(Math.random() * 4e9);
+  const p = followPress;
+  const send = () => post('/api/jog', { t: 4, v: speed().toFixed(3), p: p, g: fgain().toFixed(4) });
+  send(); followTimer = setInterval(send, 100);
+  $('follow').textContent = 'Follow load: ON'; $('follow').classList.add('held');
+}
+function followOff() {
+  if (followTimer) { clearInterval(followTimer); followTimer = null; post('/api/jog', { t: 4, v: 0, p: followPress }); }
+  $('follow').textContent = 'Follow load: off'; $('follow').classList.remove('held');
+}
+$('follow').onclick = () => { if (followTimer) followOff(); else followOn(); };
+$('fgain').onchange = () => post('/api/jog', { g: fgain().toFixed(4) });
+document.addEventListener('visibilitychange', () => { if (document.hidden) followOff(); });
+function stopAll() { idRun = null; followOff(); jogStop(); cmd('stop'); }
 $('stopall').onclick = stopAll;
-$('home').onclick = () => cmd('home');
-$('zero').onclick = () => cmd('zero');
+$('home').onclick = () => cmd('home', { cell: Math.round(speed() * 1000), kg: $('hmax').value });
 $('clear').onclick = () => cmd('clear');
 
 // ---------------------------------------------------------------- identification
@@ -400,7 +472,7 @@ function evaluate(ch, s) {
     const axis = Math.abs(dr) >= Math.abs(dp) ? 'roll' : 'pitch', da = axis === 'roll' ? dr : dp;
     const r = { axis: axis, dir: sgn(da), enc: cfg.es[ch] * sgn(dc), cpd: Math.abs(dc / da) };
     idRes[ch] = r;
-    const what = axis === 'roll' ? (r.dir > 0 ? 'right side down' : 'left side down') : (r.dir > 0 ? 'front up' : 'front down');
+    const what = axis === 'roll' ? (r.dir > 0 ? 'down' : 'up') : (r.dir > 0 ? 'left' : 'right');
     txt += '<b>' + axis.toUpperCase() + '</b>, “+” tilts ' + what + ', ' + Math.round(r.cpd) + ' counts/° <span class="mut">(' +
       dc + ' counts, roll ' + dr.toFixed(2) + '°, pitch ' + dp.toFixed(2) + '°)</span>';
     if (small > 0.4 * big) txt += ' <span class="warn">both axes moved: is the IMU square to the platform?</span>';

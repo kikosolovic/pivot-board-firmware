@@ -6,12 +6,16 @@
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include <math.h>
+#include <new>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "bench/bench.h"
 #include "build_config.h"
+#include "control/attitude_estimator.h"
+#include "control/balance_algo/adrc_balance.h"
 #include "hal/actuators.h"
 #include "hal/imu.h"
 #include "hal/load_cells.h"
@@ -23,12 +27,25 @@ namespace bench_io {
 namespace {
 
 constexpr const char* TAG = "bench";
-constexpr uint32_t kTickMs = 5U;             // 200 Hz
-constexpr uint32_t kSampleEveryTicks = 4U;   // 50 Hz into the graph buffer
+constexpr uint32_t kTickMs = 1000U / BENCH_RATE_HZ;   // 10 ms: control tick and sensor pass
+static_assert(kTickMs * BENCH_RATE_HZ == 1000U, "BENCH_RATE_HZ must divide 1000");
+constexpr float kTickS = static_cast<float>(kTickMs) / 1000.0F;   // AHRS period and ADRC step
+constexpr uint32_t kAhrsSettleTicks = BENCH_RATE_HZ;               // 1 s of AHRS before its angle is used
+constexpr uint32_t kImuStaleMs = 50U;        // no IMU sample for this long -> no tilt (5 periods at 100 Hz)
+// IMU gone this long -> restart the AHRS (and wait AHRS_SETTLE_TICKS) when it is back.
+// Shorter gaps just continue: the attitude barely moves in that time, and a restart
+// would turn every short hiccup into a 1 s outage.
+constexpr uint32_t kAhrsResetMs = 1000U;
+constexpr uint32_t kImuDeadMs = 1000U;       // no IMU data this long -> re-initialise the IMU
+constexpr float kDegToRad = 0.0174532925F;
+constexpr uint32_t kSampleEveryTicks = 2U;   // 50 Hz into the graph buffer
 constexpr size_t kRingLen = 256U;            // ~5 s of graph samples
 constexpr size_t kMaxSamplesPerReply = 60U;
-constexpr uint32_t kReinitEveryMs = 5000U;   // retry missing sensors
-constexpr float kLcAlpha = 0.05F;            // EMA on each new load cell conversion (~0.1 s)
+constexpr uint32_t kReinitEveryMs = 5000U;   // retry a missing IMU
+constexpr uint32_t kCellReinitEveryMs = 2000U;   // retry one missing / stuck load cell
+constexpr uint32_t kLcStaleReinitMs = 1000U; // a load cell stopped converting this long -> re-init
+constexpr float kLcAlpha = 0.05F;            // EMA per new load cell conversion (100/s: ~0.2 s): display, tare
+constexpr float kLcFastAlpha = 0.3F;         // lighter EMA for Follow load (~30 ms)
 constexpr float kRadToDeg = 57.2957795F;
 // A missing device NAKs in ~0.1 ms, but a bus without pull-ups hits the timeout on
 // every transfer (Arduino default 50 ms): keep it short so a dead bus cannot stall the loop.
@@ -48,7 +65,16 @@ struct Shared {
     // Status (latest)
     bool imu_ok;
     uint32_t imu_errs;
+    uint32_t imu_gaps, imu_gap_max, imu_resets;   // sensor task: see SensorFrame
+    float imu_rep_hz, imu_pkt_per_pass;
     float imu_hz;
+    // Control task (100 Hz, no I2C) and sensor task (all I2C) timing, last second
+    float loop_hz;                 // control ticks per second (100 = on time)
+    float work_us, max_us;         // control tick: average / longest work time
+    float sens_hz;                 // sensor task passes per second
+    float lc_us, imu_us;           // sensor task: average time of one load cell batch / one IMU read
+    bool ahrs_ok;                  // AHRS settled and fed
+    float roll_acc, pitch_acc;     // accelerometer-only tilt (deg, level offsets removed): sanity check
     float acc[3];
     float gyro[3];
     float mag[3];
@@ -66,6 +92,19 @@ struct Shared {
     uint8_t i2c_pins;    // live levels: bit0 SDA, bit1 SCL (idle bus must be 1, 1)
     int8_t jog_target;   // -1 none
     float jog_v;
+    // Homing sequence (copied from g_home each tick, read by the web task)
+    bool home_done;
+    bool home_active;
+    const char* home_step;
+    int32_t home_lim[2][2];
+    float home_max_deg;
+    // Follow load (computed while it runs, read by the web task)
+    float fol_gain;      // deg per mm
+    float fol_x, fol_y;  // CoP mm, + = right / front
+    float fol_kg;        // total load
+    float fol_t[2];      // target tilt deg: [0] right side down, [1] back down
+    float fol_sp[2];     // ADRC setpoints, deg, [roll, pitch] axis (0 when not following)
+    float fol_u[2];      // ADRC outputs [-1, 1], [roll, pitch]
     char msg[96];        // last command result
     char scan[256];      // last I2C scan
     // Graph samples
@@ -77,7 +116,9 @@ Shared g_s{};
 SemaphoreHandle_t g_mutex = nullptr;
 QueueHandle_t g_cmds = nullptr;
 StaticTask_t g_tcb;
-StackType_t g_stack[6144];
+StackType_t g_stack[12288];   // the generated AHRS keeps its matrices on the stack
+StaticTask_t g_sens_tcb;
+StackType_t g_sens_stack[6144];
 
 struct QueuedCmd {
     Cmd c;
@@ -91,6 +132,8 @@ std::atomic<int> g_jog_permille{0};
 std::atomic<uint32_t> g_jog_ms{0U};
 // Id of the last press that was released: its late keep-alives are ignored.
 std::atomic<uint32_t> g_jog_released{0U};
+// Follow-load gain from the page, in micro-degrees per mm.
+std::atomic<int> g_follow_gain_udeg{static_cast<int>(PASSIVE_TILT_DEG_PER_MM * 1e6F)};
 
 LoadCells g_cells(Wire);
 
@@ -214,28 +257,317 @@ void scanI2c() {
     memcpy(g_s.scan, out, sizeof(out));
 }
 
+// ---------------------------------------------------------------- homing sequence
+// Starts from a platform levelled by hand (jog actuators 1/2 to level first):
+//   settle   1 s still, then zero: load cell tare, IMU level, encoder counts = 0
+//   sweeps   pitch + (left), pitch - (right), back to 0; roll - (up), roll + (down),
+//            back to 0. Each stops when the IMU reaches +/- max tilt; the encoder
+//            count there is that side's limit. Both axes back at 0 -> homed.
+// From the moment both axes are measured, the driver refuses any move past the
+// limits (IActuators::setLimits). Tilt-by-axis jog needs homed; raw actuator jog
+// works before (it is how the platform is levelled).
+enum class HStep : uint8_t { kIdle, kSettle, kSweep, kCentre, kFinalCentre };
+
+struct Sweep {
+    Axis axis;
+    int8_t sign;
+    const char* what;
+};
+constexpr Sweep kSweeps[4] = {
+    {Axis::kPitch, +1, "pitch + (left)"},
+    {Axis::kPitch, -1, "pitch - (right)"},
+    {Axis::kRoll, -1, "roll - (up)"},
+    {Axis::kRoll, +1, "roll + (down)"},
+};
+
+struct Homing {
+    HStep step = HStep::kIdle;
+    bool homed = false;
+    uint8_t idx = 0U;          // kSweeps index
+    uint32_t t0 = 0U;          // step start
+    uint32_t imu_lost_ms = 0U; // 0 = IMU fine
+    float max_deg = HOMING_MAX_TILT_DEG;
+    float speed = 0.6F;        // |u| while tilting, from the page's speed slider
+    float tilt0 = 0.0F;        // tilt at the start of a sweep
+    int32_t lim[2][2] = {{0, 0}, {0, 0}};   // [axis][0 = negative, 1 = positive], axis counts
+};
+Homing g_home;
+std::atomic<uint32_t> g_last_imu_ms{0U};   // last good IMU read (bench_io task)
+
+bool homingActive() { return g_home.step != HStep::kIdle; }
+
+const char* homingStepName() {
+    switch (g_home.step) {
+        case HStep::kSettle: return "zeroing";
+        case HStep::kSweep: return kSweeps[g_home.idx].what;
+        case HStep::kCentre: return "back to centre";
+        case HStep::kFinalCentre: return "back to centre";
+        case HStep::kIdle: break;
+    }
+    return g_home.homed ? "homed" : "not homed";
+}
+
+void homingFail(IActuators& act, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+void homingFail(IActuators& act, const char* fmt, ...) {
+    char tmp[sizeof(g_s.msg)];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    g_home.step = HStep::kIdle;
+    g_home.homed = false;
+    act.clearLimits();
+    LOGE(TAG, "homing failed: %s", tmp);
+    setMsg("homing failed: %s", tmp);
+}
+
+void homingInvalidate(IActuators& act) {
+    g_home.step = HStep::kIdle;
+    g_home.homed = false;
+    act.clearLimits();
+}
+
+// Encoder position loop: |u| between HOMING_MIN_CMD (to move at all) and speed.
+float posCmdAt(int32_t err, float sp) {
+    if ((err <= HOMING_POS_TOL_COUNTS) && (err >= -HOMING_POS_TOL_COUNTS)) { return 0.0F; }
+    float mag = sp * fminf(1.0F, fabsf(static_cast<float>(err)) / static_cast<float>(HOMING_FULL_ERR_COUNTS));
+    mag = fminf(sp, fmaxf(HOMING_MIN_CMD, mag));
+    return (err > 0) ? mag : -mag;
+}
+float posCmd(int32_t err) { return posCmdAt(err, g_home.speed); }
+
+uint8_t chOf(Axis a) { return (a == Axis::kRoll) ? (ACT_ROLL_CHANNEL - 1U) : static_cast<uint8_t>(2U - ACT_ROLL_CHANNEL); }
+int dirOf(Axis a) { return (a == Axis::kRoll) ? ACT_ROLL_DIR : ACT_PITCH_DIR; }
+
+// Axis limits -> physical channel limits (axis counts = dir * channel counts).
+void channelLimits(int32_t mn[2], int32_t mx[2]) {
+    for (int ax = 0; ax < 2; ++ax) {
+        const Axis a = static_cast<Axis>(ax);
+        const uint8_t ch = chOf(a);
+        if (dirOf(a) > 0) {
+            mn[ch] = g_home.lim[ax][0];
+            mx[ch] = g_home.lim[ax][1];
+        } else {
+            mn[ch] = -g_home.lim[ax][1];
+            mx[ch] = -g_home.lim[ax][0];
+        }
+    }
+}
+void applyLimits(IActuators& act) {
+    int32_t mn[2] = {0, 0}, mx[2] = {0, 0};
+    channelLimits(mn, mx);
+    act.setLimits(mn, mx);
+}
+
+// ---------------------------------------------------------------- follow load
+// The release PASSIVE law (adrc_balance.cpp, follow_cop) without disruptions:
+// CoP from the four cells, tilt toward it = gain * CoP, capped at the homed max tilt,
+// level below FOLLOW_MIN_TOTAL_KG. The release ADRC (AdrcBalanceAlgo, setpoint
+// override) holds that tilt on the AHRS angle; the driver keeps it inside the
+// homing limits. out = {x mm, y mm, total kg, right-down deg, back-down deg}.
+void followTargets(const float lc_raw[4], float out[5]) {
+    float kg[4];
+    float total = 0.0F;
+    for (int i = 0; i < 4; ++i) {
+        const float sc = (fabsf(g_s.lc_scale[i]) > 1e-6F) ? g_s.lc_scale[i] : DEFAULT_LC_SCALE_COUNTS_PER_KG;
+        kg[i] = fmaxf(0.0F, (lc_raw[i] - g_s.lc_tare[i]) / sc);   // no negative load
+        total += kg[i];
+    }
+    const float gain = static_cast<float>(g_follow_gain_udeg.load()) * 1e-6F;
+    float x = 0.0F, y = 0.0F;   // FL, FR, BL, BR; x + = right, y + = front
+    if (total >= FOLLOW_MIN_TOTAL_KG) {
+        x = HALF_SPAN_MM * ((kg[1] + kg[3]) - (kg[0] + kg[2])) / total;
+        y = HALF_SPAN_MM * ((kg[0] + kg[1]) - (kg[2] + kg[3])) / total;
+    }
+    const float maxd = g_home.max_deg;
+    out[0] = x;
+    out[1] = y;
+    out[2] = total;
+    out[3] = fmaxf(-maxd, fminf(maxd, gain * x));    // right side down
+    out[4] = fmaxf(-maxd, fminf(maxd, -gain * y));   // back down
+}
+
+// Physical target -> axis setpoint (deg). Physical channel ch moves "right side down"
+// (ch 0) / "back down" (ch 1) when driven FOLLOW_CH_SIGN[ch]; an axis is ch * dir.
+float followAxisSp(Axis a, const float fol[5]) {
+    const uint8_t ch = chOf(a);
+    const float t = (ch == 0U) ? fol[3] : fol[4];
+    return static_cast<float>(dirOf(a)) * static_cast<float>(FOLLOW_CH_SIGN[ch]) * t;
+}
+
+void homingStart(IActuators& act, int speed_permille, float max_deg, bool* old_homing_req) {
+    *old_homing_req = false;
+    act.stopHoming();
+    g_jog_target.store(-1);
+    if ((millis() - g_last_imu_ms.load()) > HOMING_IMU_LOST_MS) {
+        setMsg("cannot home: IMU not connected (no IMU data)");
+        return;
+    }
+    if (act.fault() != kActOk) {
+        setMsg("cannot home: actuator fault, clear it first");
+        return;
+    }
+    if (!(max_deg >= 0.5F) || (max_deg > HOMING_MAX_TILT_LIMIT_DEG)) {
+        setMsg("cannot home: max tilt must be 0.5 to %.0f deg", HOMING_MAX_TILT_LIMIT_DEG);
+        return;
+    }
+    homingInvalidate(act);
+    g_home.max_deg = max_deg;
+    g_home.speed = fminf(1.0F, fmaxf(0.05F, static_cast<float>(speed_permille) / 1000.0F));
+    g_home.step = HStep::kSettle;
+    g_home.t0 = millis();
+    g_home.imu_lost_ms = 0U;
+    setMsg("homing: hold still, zeroing (max tilt %.1f deg, speed %.0f%%)", max_deg, g_home.speed * 100.0F);
+}
+
+// One tick. imu_got: a fresh IMU reading this tick; roll/pitch: level offsets removed.
+// Fills u[axis]; the caller writes them. Returns false when idle.
+bool homingTick(uint32_t now, bool imu_got, float roll, float pitch, IActuators& act, float u[2]) {
+    u[0] = 0.0F;
+    u[1] = 0.0F;
+    Homing& h = g_home;
+    if (h.step == HStep::kIdle) { return false; }
+    if (imu_got) {
+        h.imu_lost_ms = 0U;
+    } else if (h.imu_lost_ms == 0U) {
+        h.imu_lost_ms = now;
+    } else if ((now - h.imu_lost_ms) > HOMING_IMU_LOST_MS) {
+        homingFail(act, "IMU lost");
+        return true;
+    }
+    if (act.fault() != kActOk) {
+        homingFail(act, "actuator fault %u (stall?): clear it and home again", act.fault());
+        return true;
+    }
+    const float tilt[2] = {roll, pitch};
+    const int32_t c[2] = {act.encoderCounts(Axis::kRoll), act.encoderCounts(Axis::kPitch)};
+    const uint32_t el = now - h.t0;
+    auto next = [&](HStep s) {
+        h.step = s;
+        h.t0 = now;
+    };
+    switch (h.step) {
+        case HStep::kSettle:
+            if (el < HOMING_SETTLE_MS) { break; }
+            {
+                Lock l;
+                for (int i = 0; i < 4; ++i) { g_s.lc_tare[i] = g_s.lc_filt[i]; }
+                g_cells.setCalibration(g_s.lc_tare, g_s.lc_scale);
+                g_s.imu_off[0] = g_s.roll_raw;
+                g_s.imu_off[1] = g_s.pitch_raw;
+            }
+            act.zeroHere();
+            act.clearLimits();
+            LOGI(TAG, "homing: load cells tared, IMU level set, encoders zeroed");
+            h.idx = 0U;
+            h.tilt0 = 0.0F;
+            next(HStep::kSweep);
+            break;
+        case HStep::kSweep: {
+            const Sweep& sw = kSweeps[h.idx];
+            const int ax = static_cast<int>(sw.axis);
+            if ((tilt[ax] * static_cast<float>(sw.sign)) >= h.max_deg) {
+                if ((c[ax] * sw.sign) < HOMING_MIN_TRAVEL_COUNTS) {
+                    homingFail(act, "%s reached %.1f deg but the encoder read %ld: wrong ACT_ENC_SIGN or no counts", sw.what,
+                               h.max_deg, static_cast<long>(c[ax]));
+                    return true;
+                }
+                h.lim[ax][(sw.sign > 0) ? 1 : 0] = c[ax];
+                LOGI(TAG, "homing: %s limit %ld counts", sw.what, static_cast<long>(c[ax]));
+                if ((h.idx == 1U) || (h.idx == 3U)) {
+                    next(HStep::kCentre);
+                } else {
+                    ++h.idx;
+                    h.tilt0 = tilt[static_cast<int>(kSweeps[h.idx].axis)];
+                    next(HStep::kSweep);
+                }
+                break;
+            }
+            if ((el > 1000U) && (((tilt[ax] - h.tilt0) * static_cast<float>(sw.sign)) < -0.5F)) {
+                homingFail(act, "%s tilts the wrong way: check ACT_%s_DIR", sw.what, (sw.axis == Axis::kRoll) ? "ROLL" : "PITCH");
+                return true;
+            }
+            if (el > HOMING_MOVE_TIMEOUT_MS) {
+                homingFail(act, "%s did not reach %.1f deg in %lu s (at %.2f deg, %ld counts)", sw.what, h.max_deg,
+                           static_cast<unsigned long>(HOMING_MOVE_TIMEOUT_MS / 1000U), tilt[ax], static_cast<long>(c[ax]));
+                return true;
+            }
+            u[ax] = static_cast<float>(sw.sign) * h.speed;
+            break;
+        }
+        case HStep::kCentre: {
+            const int ax = static_cast<int>(kSweeps[h.idx].axis);
+            u[ax] = posCmd(-c[ax]);
+            if (u[ax] == 0.0F) {
+                if (h.idx == 1U) {
+                    h.idx = 2U;
+                    h.tilt0 = tilt[static_cast<int>(kSweeps[2].axis)];
+                    next(HStep::kSweep);
+                } else {
+                    applyLimits(act);
+                    next(HStep::kFinalCentre);
+                }
+            } else if (el > HOMING_MOVE_TIMEOUT_MS) {
+                homingFail(act, "could not return to the centre (%ld counts)", static_cast<long>(c[ax]));
+                return true;
+            }
+            break;
+        }
+        case HStep::kFinalCentre:
+            u[0] = posCmd(-c[0]);
+            u[1] = posCmd(-c[1]);
+            if ((u[0] == 0.0F) && (u[1] == 0.0F)) {
+                h.step = HStep::kIdle;
+                h.homed = true;
+                setMsg("homed: roll %ld..%ld, pitch %ld..%ld counts (+/-%.1f deg)", static_cast<long>(h.lim[0][0]),
+                       static_cast<long>(h.lim[0][1]), static_cast<long>(h.lim[1][0]), static_cast<long>(h.lim[1][1]),
+                       h.max_deg);
+            } else if (el > HOMING_MOVE_TIMEOUT_MS) {
+                homingFail(act, "could not return to the centre");
+                return true;
+            }
+            break;
+        case HStep::kIdle:
+            break;
+    }
+    return true;
+}
+
 void initSensors(IImu& imu, bool* imu_ok, uint8_t* lc_mask) {
     if (*lc_mask != 0x0FU) { *lc_mask = g_cells.begin(); }
     if (!*imu_ok) { *imu_ok = imu.begin(); }
 }
 
-void handleCmd(const QueuedCmd& q, IActuators& act, bool* homing_req, bool* reinit) {
+// Requests for the sensor task (it owns the I2C bus).
+std::atomic<bool> g_req_scan{false};
+std::atomic<bool> g_req_reinit{false};
+std::atomic<bool> g_allow_autoinit{true};   // control: nothing moves (init blocks the bus)
+
+void handleCmd(const QueuedCmd& q, IActuators& act, bool* homing_req) {
     Shared& s = g_s;
+    if (homingActive() && (q.c != kCmdStop) && (q.c != kCmdScanI2c)) {
+        setMsg("busy homing: Stop first");
+        return;
+    }
     switch (q.c) {
         case kCmdStop:
             *homing_req = false;
             act.stopHoming();
             g_jog_target.store(-1);
+            if (homingActive()) {
+                homingInvalidate(act);
+                setMsg("homing stopped: not homed");
+                return;
+            }
             setMsg("stopped");
             break;
         case kCmdHome:
-            act.clearFault();
-            *homing_req = true;
-            setMsg("homing: to the end stops, then half a stroke");
-            break;
+            homingStart(act, q.arg_i, q.arg_f, homing_req);
+            return;
         case kCmdZero:
             act.zeroHere();
-            setMsg("centre set here (counts = 0)");
+            homingInvalidate(act);
+            setMsg("centre set here (counts = 0): not homed, run Home");
             break;
         case kCmdClearFault:
             act.clearFault();
@@ -311,11 +643,11 @@ void handleCmd(const QueuedCmd& q, IActuators& act, bool* homing_req, bool* rein
             return;
         }
         case kCmdScanI2c:
-            scanI2c();
-            setMsg("I2C scan done");
+            g_req_scan.store(true);
+            setMsg("I2C scan requested");
             return;
         case kCmdReinit:
-            *reinit = true;
+            g_req_reinit.store(true);
             setMsg("re-initialising sensors");
             return;
         case kCmdStallCheck:
@@ -328,18 +660,211 @@ void handleCmd(const QueuedCmd& q, IActuators& act, bool* homing_req, bool* rein
     if (q.c == kCmdLevel) { setMsg("IMU level set here"); }
 }
 
-void taskMain(void*) {
+// ---------------------------------------------------------------- sensor task
+// Owns the I2C bus. One pass every kTickMs (100 Hz): the IMU, then all four load
+// cells, so every sensor is sampled at the same 100 Hz. Publishes the newest values; the control task
+// never waits on the bus.
+struct SensorFrame {
+    LoadCellReading lc;        // newest poll (kg with tare / scale applied)
+    uint32_t lc_count[4];      // conversions read so far, per cell
+    ImuReading imu;            // newest good IMU sample
+    float mag[3];
+    bool mag_ok;
+    uint32_t imu_count;        // good IMU reads so far
+    uint32_t imu_ms;           // millis() of the newest good IMU read
+    bool imu_ok;               // IMU driver up
+    uint8_t lc_mask;           // load cells up
+    float hz, lc_us, imu_us;   // passes / s, average µs per cell batch / IMU read
+    uint32_t imu_gaps;         // IMU gaps > kImuStaleMs since boot
+    uint32_t imu_gap_max;      // longest IMU gap in the last 1 s window, ms
+    uint32_t imu_resets;       // BNO08x self-resets since boot
+    float imu_rep_hz;          // sensor reports received per second (accel + gyro + ...)
+    float imu_pkt_per_pass;    // SHTP packet reads per IMU read
+};
+SensorFrame g_frame{};
+portMUX_TYPE g_frame_mux = portMUX_INITIALIZER_UNLOCKED;
+
+void sensorTask(void*) {
     if (!Wire.begin(pins::kI2cSda, pins::kI2cScl, I2C_FREQ_HZ)) { LOGE(TAG, "I2C init failed"); }
     Wire.setTimeOut(kI2cTimeoutMs);
     IImu& imu = boardImu();
-    IActuators& act = boardActuators();
     bool imu_ok = false;
     uint8_t lc_mask = 0U;
     initSensors(imu, &imu_ok, &lc_mask);
     Wire.setClock(I2C_FREQ_HZ);
-    (void)act.begin();
+    {
+        float tare[4], scale[4];
+        {
+            Lock l;
+            memcpy(tare, g_s.lc_tare, sizeof(tare));
+            memcpy(scale, g_s.lc_scale, sizeof(scale));
+        }
+        g_cells.setCalibration(tare, scale);
+    }
     scanI2c();
+    {   // Bus speed check (boot log): clock setting and the real time of small transfers.
+        selectMux(LOAD_CELL_MUX_CHANNEL[0]);
+        uint32_t t0 = micros();
+        for (int i = 0; i < 20; ++i) { selectMux(LOAD_CELL_MUX_CHANNEL[0]); }
+        const uint32_t mux_us = (micros() - t0) / 20U;
+        t0 = micros();
+        for (int i = 0; i < 20; ++i) {
+            Wire.beginTransmission(NAU7802_ADDR);
+            Wire.write(0x00U);
+            (void)Wire.endTransmission(false);
+            (void)Wire.requestFrom(static_cast<uint16_t>(NAU7802_ADDR), static_cast<uint8_t>(1U));
+            while (Wire.available() > 0) { (void)Wire.read(); }
+        }
+        const uint32_t reg_us = (micros() - t0) / 20U;
+        selectMux(-1);
+        LOGI(TAG, "I2C clock %lu Hz: mux write (2 bytes) %lu us, register read (1+1 bytes) %lu us",
+             static_cast<unsigned long>(Wire.getClock()), static_cast<unsigned long>(mux_us), static_cast<unsigned long>(reg_us));
+    }
 
+    uint32_t imu_init_ms = millis();
+    uint32_t cell_init_ms[4] = {millis(), millis(), millis(), millis()};
+    uint32_t window_ms = millis();
+    uint32_t passes = 0U, lc_us_sum = 0U, imu_us_sum = 0U;
+    uint32_t imu_good_ms = millis();   // last good IMU read
+    uint32_t imu_gaps = 0U;            // IMU gaps longer than kImuStaleMs, since boot
+    uint32_t imu_gap_max = 0U;         // longest gap in the current 1 s window, ms
+    uint8_t next_cell = 0U;
+    TickType_t wake = xTaskGetTickCount();
+    bool did_init = false;
+    uint32_t rep0 = 0U, pkt0 = 0U;
+    for (;;) {
+        const uint32_t now = millis();
+        if (g_req_scan.exchange(false)) {
+            scanI2c();
+            setMsg("I2C scan done");
+        }
+        if (g_req_reinit.exchange(false)) {   // page button: everything, blocks the bus (~1 s)
+            portENTER_CRITICAL(&g_frame_mux);
+            g_frame.imu_ok = false;
+            portEXIT_CRITICAL(&g_frame_mux);
+            imu_ok = false;
+            lc_mask = 0U;
+            initSensors(imu, &imu_ok, &lc_mask);
+            Wire.setClock(I2C_FREQ_HZ);
+            Wire.setTimeOut(kI2cTimeoutMs);
+            imu_init_ms = millis();
+            for (uint32_t& t : cell_init_ms) { t = imu_init_ms; }
+            did_init = true;
+        } else if (g_allow_autoinit.load()) {
+            // Automatic recovery, the broken part only. The IMU (begin ~1 s) only if it
+            // is down; a load cell one at a time (tens of ms), so the IMU keeps being read.
+            if (!imu_ok && ((now - imu_init_ms) > kReinitEveryMs)) {
+                portENTER_CRITICAL(&g_frame_mux);
+                g_frame.imu_ok = false;
+                portEXIT_CRITICAL(&g_frame_mux);
+                imu_ok = imu.begin();
+                imu_init_ms = millis();
+            } else {
+                const uint8_t i = next_cell;
+                next_cell = static_cast<uint8_t>((next_cell + 1U) & 3U);
+                const bool down = ((lc_mask >> i) & 1U) == 0U;
+                const bool stale = !down && ((now - g_cells.lastConversionMs(i)) > kLcStaleReinitMs);
+                if ((down || stale) && ((now - cell_init_ms[i]) > kCellReinitEveryMs)) {
+                    if (stale) { LOGW(TAG, "load cell %u stopped converting: re-initialising it", i); }
+                    lc_mask = g_cells.beginCell(i);
+                    cell_init_ms[i] = millis();
+                    did_init = true;
+                }
+            }
+        }
+        if (did_init) {
+            did_init = false;
+            float tare[4], scale[4];
+            {
+                Lock l;
+                memcpy(tare, g_s.lc_tare, sizeof(tare));
+                memcpy(scale, g_s.lc_scale, sizeof(scale));
+            }
+            g_cells.setCalibration(tare, scale);
+        }
+
+        const uint32_t t0 = micros();
+        ImuReading ir{};
+        const bool got = imu_ok && imu.read(&ir);
+        float mag[3] = {0.0F, 0.0F, 0.0F};
+        const bool mag_ok = got && imu.rawMag(mag);
+        const uint32_t t1 = micros();
+        LoadCellReading lc{};
+        g_cells.poll(millis(), &lc);   // all four (320 SPS each: a new conversion every pass)
+        const uint32_t t2 = micros();
+
+        // IMU gap statistics (page) and a dead IMU -> re-init.
+        const uint32_t tnow = millis();
+        if (got) {
+            const uint32_t gap = tnow - imu_good_ms;
+            if (gap > kImuStaleMs) { ++imu_gaps; }
+            if (gap > 100U) {
+                LOGW(TAG, "IMU gap %lu ms (BNO08x self-resets so far: %lu)", static_cast<unsigned long>(gap),
+                     static_cast<unsigned long>(imu.selfResets()));
+            }
+            if (gap > imu_gap_max) { imu_gap_max = gap; }
+            imu_good_ms = tnow;
+        } else if (imu_ok && ((tnow - imu_good_ms) > kImuDeadMs)) {
+            LOGW(TAG, "IMU: no data for %lu ms, re-initialising it", static_cast<unsigned long>(tnow - imu_good_ms));
+            imu_ok = false;
+            imu_init_ms = tnow - kReinitEveryMs - 1U;   // right away (when allowed)
+        }
+
+        portENTER_CRITICAL(&g_frame_mux);
+        g_frame.lc = lc;
+        for (int i = 0; i < 4; ++i) {
+            if (lc.new_data[i]) { ++g_frame.lc_count[i]; }
+        }
+        if (got) {
+            g_frame.imu = ir;
+            memcpy(g_frame.mag, mag, sizeof(mag));
+            g_frame.mag_ok = mag_ok;
+            ++g_frame.imu_count;
+            g_frame.imu_ms = millis();
+        }
+        g_frame.imu_ok = imu_ok;
+        g_frame.lc_mask = lc_mask;
+        portEXIT_CRITICAL(&g_frame_mux);
+
+        ++passes;
+        imu_us_sum += t1 - t0;
+        lc_us_sum += t2 - t1;
+        if ((now - window_ms) >= 1000U) {
+            const float w = static_cast<float>(now - window_ms) / 1000.0F;
+            const float n = static_cast<float>((passes > 0U) ? passes : 1U);
+            portENTER_CRITICAL(&g_frame_mux);
+            g_frame.hz = static_cast<float>(passes) / w;
+            g_frame.imu_us = static_cast<float>(imu_us_sum) / n;
+            g_frame.lc_us = static_cast<float>(lc_us_sum) / n;
+            g_frame.imu_gaps = imu_gaps;
+            g_frame.imu_gap_max = imu_gap_max;
+            g_frame.imu_resets = imu.selfResets();
+            g_frame.imu_rep_hz = static_cast<float>(imu.reportCount() - rep0) / w;
+            g_frame.imu_pkt_per_pass = static_cast<float>(imu.packetReads() - pkt0) / n;
+            rep0 = imu.reportCount();
+            pkt0 = imu.packetReads();
+            portEXIT_CRITICAL(&g_frame_mux);
+            imu_gap_max = 0U;
+            passes = imu_us_sum = lc_us_sum = 0U;
+            window_ms = now;
+        }
+        // Next pass on the 10 ms grid. Late (a re-init held the bus): start a new grid
+        // instead of running the missed passes back to back.
+        if (xTaskDelayUntil(&wake, pdMS_TO_TICKS(kTickMs)) == pdFALSE) { wake = xTaskGetTickCount(); }
+    }
+}
+
+// ---------------------------------------------------------------- control task
+// Exactly BENCH_RATE_HZ (100 Hz), never touches I2C: newest sensor values -> release
+// AHRS (stepped every tick, period set to 10 ms) -> homing / jog / Follow load
+// (release ADRC, 10 ms step) -> actuators.
+AttitudeEstimator g_ahrs;
+AdrcBalanceAlgo* g_adrc = nullptr;
+alignas(AdrcBalanceAlgo) uint8_t g_adrc_storage[sizeof(AdrcBalanceAlgo)];
+
+void taskMain(void*) {
+    IActuators& act = boardActuators();
+    (void)act.begin();
     {
         const PivotConfig cfg = config_store::get();
         Lock l;
@@ -347,78 +872,78 @@ void taskMain(void*) {
         memcpy(g_s.lc_scale, cfg.lc_scale, sizeof(g_s.lc_scale));
         g_s.imu_off[0] = cfg.imu_off_roll;
         g_s.imu_off[1] = cfg.imu_off_pitch;
-        g_cells.setCalibration(g_s.lc_tare, g_s.lc_scale);
     }
+    g_ahrs.init();
+    g_ahrs.setPeriod(kTickS);
+    const float dt = kTickS;
+    g_adrc = new (g_adrc_storage) AdrcBalanceAlgo(AdrcTuning{ADRC_B0, ADRC_WC, ADRC_WO, ADRC_UMAX},
+                                                  AdrcTuning{ADRC_B0, ADRC_WC, ADRC_WO, ADRC_UMAX}, dt);
+    // The sensor task: same core, just below this one (it is preempted every tick,
+    // mid-transfer is fine: nothing here uses the bus).
+    (void)xTaskCreateStaticPinnedToCore(sensorTask, "bench_i2c", sizeof(g_sens_stack) / sizeof(g_sens_stack[0]), nullptr,
+                                        CONTROL_TASK_PRIO - 1U, g_sens_stack, &g_sens_tcb, CORE_CONTROL);
 
-    const float dt = static_cast<float>(kTickMs) / 1000.0F;
-    // Complementary filter: k = weight of the gyro-propagated angle.
-    const float tilt_k = IMU_TILT_TAU_S / (IMU_TILT_TAU_S + dt);
     bool homing_req = false;
-    bool reinit = false;
-    bool tilt_init = false;
-    float roll_f = 0.0F, pitch_f = 0.0F;
+    float roll_f = 0.0F, pitch_f = 0.0F;   // AHRS, deg (level offsets not removed)
     uint32_t tick = 0U;
-    uint32_t last_init_ms = millis();
-    uint32_t rate_window_ms = millis();
-    uint32_t imu_reads = 0U;
-    uint32_t lc_new[4] = {0U, 0U, 0U, 0U};
+    uint32_t ahrs_ticks = 0U;              // ticks fed since the last AHRS restart
+    uint32_t imu_seen_ms = millis();
+    bool fol_was_on = false;
+    uint32_t window_ms = millis();
+    uint32_t imu_count0 = 0U;
+    uint32_t lc_count0[4] = {0U, 0U, 0U, 0U};
+    uint32_t lc_seen[4] = {0U, 0U, 0U, 0U};
+    uint32_t loops = 0U, work_us_sum = 0U, max_us = 0U;
+    float lc_fast[4] = {0.0F, 0.0F, 0.0F, 0.0F};
     float lc_filt[4] = {0.0F, 0.0F, 0.0F, 0.0F};
     bool lc_seeded[4] = {false, false, false, false};
 
     TickType_t last_wake = xTaskGetTickCount();
     for (;;) {
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(kTickMs));
+        const uint32_t t_work0 = micros();
         const uint32_t now = millis();
         ++tick;
 
         QueuedCmd q{};
-        while (xQueueReceive(g_cmds, &q, 0) == pdTRUE) { handleCmd(q, act, &homing_req, &reinit); }
+        while (xQueueReceive(g_cmds, &q, 0) == pdTRUE) { handleCmd(q, act, &homing_req); }
 
-        // Auto-retry missing sensors, but never while something moves (init blocks the loop).
-        const bool idle = (g_jog_target.load() < 0) && !homing_req;
-        if (reinit || (idle && ((lc_mask != 0x0FU) || !imu_ok) && ((now - last_init_ms) > kReinitEveryMs))) {
-            if (reinit) {
-                imu_ok = false;
-                lc_mask = 0U;
-            }
-            reinit = false;
-            last_init_ms = now;
-            initSensors(imu, &imu_ok, &lc_mask);
-            Wire.setClock(I2C_FREQ_HZ);
-            Wire.setTimeOut(kI2cTimeoutMs);
-            g_cells.setCalibration(g_s.lc_tare, g_s.lc_scale);
-        }
-
-        // ---- sensors
-        LoadCellReading lc{};
-        g_cells.poll(now, &lc);
+        // ---- newest sensor values
+        SensorFrame f;
+        portENTER_CRITICAL(&g_frame_mux);
+        f = g_frame;
+        portEXIT_CRITICAL(&g_frame_mux);
+        const LoadCellReading& lc = f.lc;
         for (int i = 0; i < 4; ++i) {
-            if (!lc.new_data[i]) { continue; }
-            ++lc_new[i];
+            if (f.lc_count[i] == lc_seen[i]) { continue; }   // no new conversion of this cell
+            lc_seen[i] = f.lc_count[i];
             const float r = static_cast<float>(lc.raw[i]);
             lc_filt[i] = lc_seeded[i] ? (lc_filt[i] + (kLcAlpha * (r - lc_filt[i]))) : r;
+            lc_fast[i] = lc_seeded[i] ? (lc_fast[i] + (kLcFastAlpha * (r - lc_fast[i]))) : r;
             lc_seeded[i] = true;
         }
 
-        ImuReading ir{};
-        const bool got = imu_ok && imu.read(&ir);
-        float roll_raw = 0.0F, pitch_raw = 0.0F;
-        if (got) {
-            ++imu_reads;
-            roll_raw = atan2f(ir.accel[1], ir.accel[2]) * kRadToDeg;
-            pitch_raw = atan2f(-ir.accel[0], sqrtf((ir.accel[1] * ir.accel[1]) + (ir.accel[2] * ir.accel[2]))) * kRadToDeg;
-            if (!tilt_init) {
-                roll_f = roll_raw;
-                pitch_f = pitch_raw;
-                tilt_init = true;
+        // ---- attitude: the AHRS is stepped every tick with the newest sample (its
+        // gyro integration uses kTickS per step, so the step count must be BENCH_RATE_HZ).
+        const bool imu_fresh = f.imu_ok && (f.imu_count > 0U) && ((now - f.imu_ms) <= kImuStaleMs);
+        if (imu_fresh) {
+            if ((now - imu_seen_ms) > kAhrsResetMs) {   // back after a gap: start over
+                g_ahrs.reset();
+                ahrs_ticks = 0U;
             }
-            // Small-angle body rates: roll rate = gyro x, pitch rate = gyro y (NED).
-            roll_f = (tilt_k * (roll_f + (ir.gyro[0] * kRadToDeg * dt))) + ((1.0F - tilt_k) * roll_raw);
-            pitch_f = (tilt_k * (pitch_f + (ir.gyro[1] * kRadToDeg * dt))) + ((1.0F - tilt_k) * pitch_raw);
+            imu_seen_ms = now;
+            const Attitude att = g_ahrs.step(f.imu);
+            roll_f = att.roll_rad * kRadToDeg;
+            pitch_f = att.pitch_rad * kRadToDeg;
+            if (ahrs_ticks < kAhrsSettleTicks) { ++ahrs_ticks; }
         }
+        const bool got = imu_fresh && (ahrs_ticks >= kAhrsSettleTicks);
+        if (got) { g_last_imu_ms.store(now); }
+        const float roll = roll_f - g_s.imu_off[0];     // imu_off: written by this task only
+        const float pitch = pitch_f - g_s.imu_off[1];
 
-        // ---- actuators: homing, else jog (deadman), else stop. Written every tick
-        // (feeds the driver watchdog).
+        // ---- actuators: homing, else jog / follow (deadman), else stop. Written every
+        // tick (feeds the driver watchdog).
         if (homing_req) {
             if (act.home() || (act.fault() != kActOk)) {
                 homing_req = false;
@@ -426,17 +951,50 @@ void taskMain(void*) {
                 setMsg(act.fault() == kActOk ? "homed: centre = 0 counts" : "homing failed: see the fault next to Home (details in the serial log)");
             }
         }
+        float hu[2] = {0.0F, 0.0F};
+        const bool seq = homingTick(now, got, roll, pitch, act, hu);
+        float fol[5] = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F};   // x, y, kg, right down, back down
+        followTargets(lc_fast, fol);
         int jt = g_jog_target.load();
         float jv = static_cast<float>(g_jog_permille.load()) / 1000.0F;
         if ((jt >= 0) && ((now - g_jog_ms.load()) > ACT_JOG_DEADMAN_MS)) {
             g_jog_target.store(-1);
             jt = -1;
         }
+        // Tilt-by-axis and Follow load need homed; raw actuator jog works before.
+        if (seq || (((jt == kJogRoll) || (jt == kJogPitch) || (jt == kJogFollow)) && !g_home.homed)) { jt = -1; }
         if (jt < 0) { jv = 0.0F; }
-        if (!homing_req) {
+        const bool lc_ok = lc.fresh && (lc.ok_mask == 0x0FU);
+        float fsp[2] = {0.0F, 0.0F}, fu[2] = {0.0F, 0.0F};
+        const bool fol_run = (jt == kJogFollow) && got && lc_ok;
+        if (fol_run) {
+            fsp[0] = followAxisSp(Axis::kRoll, fol);
+            fsp[1] = followAxisSp(Axis::kPitch, fol);
+            if (!fol_was_on) { g_adrc->reset(roll * kDegToRad, pitch * kDegToRad); }   // no kick at start
+            BalanceInputs bi{};
+            bi.roll_rad = roll * kDegToRad;
+            bi.pitch_rad = pitch * kDegToRad;
+            bi.dt_s = dt;
+            bi.follow_cop = false;
+            bi.sp_override = true;
+            bi.sp_roll_rad = fsp[0] * kDegToRad;
+            bi.sp_pitch_rad = fsp[1] * kDegToRad;
+            const BalanceOutputs bo = g_adrc->step(bi);
+            const float cap = fabsf(jv);   // the page's speed slider caps |u|
+            fu[0] = fmaxf(-cap, fminf(cap, bo.u_roll));
+            fu[1] = fmaxf(-cap, fminf(cap, bo.u_pitch));
+        }
+        fol_was_on = fol_run;
+        if (seq) {
+            act.write(Axis::kRoll, hu[0]);
+            act.write(Axis::kPitch, hu[1]);
+        } else if (!homing_req) {
             // Exactly one write per channel per tick (the stall timer and the reversal
             // dead time look at consecutive writes).
-            if ((jt == kJogRoll) || (jt == kJogPitch)) {
+            if (jt == kJogFollow) {   // holds still (0) while the IMU or a load cell is out
+                act.write(Axis::kRoll, fu[0]);
+                act.write(Axis::kPitch, fu[1]);
+            } else if ((jt == kJogRoll) || (jt == kJogPitch)) {
                 act.write(Axis::kRoll, (jt == kJogRoll) ? jv : 0.0F);
                 act.write(Axis::kPitch, (jt == kJogPitch) ? jv : 0.0F);
             } else {
@@ -444,27 +1002,38 @@ void taskMain(void*) {
                 act.writeChannel(1U, (jt == kJogAct2) ? jv : 0.0F);
             }
         }
+        // Sensor re-init blocks the bus for a while: only when nothing moves, or when
+        // Follow load is holding still because the load cells stopped.
+        g_allow_autoinit.store((((jt < 0) && !homing_req) || ((jt == kJogFollow) && !lc_ok)) && !homingActive());
         ActuatorStatus as{};
         act.status(&as);
 
         // ---- publish
         Lock l;
         Shared& s = g_s;
-        if (got) {
-            s.imu_ok = true;
+        s.imu_ok = got;
+        if (imu_fresh) {
             for (int i = 0; i < 3; ++i) {
-                s.acc[i] = ir.accel[i];
-                s.gyro[i] = ir.gyro[i];
+                s.acc[i] = f.imu.accel[i];
+                s.gyro[i] = f.imu.gyro[i];
+                s.mag[i] = f.mag[i];
             }
-            s.mag_ok = imu.rawMag(s.mag);
+            s.mag_ok = f.mag_ok;
             s.roll_raw = roll_f;
             s.pitch_raw = pitch_f;
-            s.roll = roll_f - s.imu_off[0];
-            s.pitch = pitch_f - s.imu_off[1];
-        } else {
-            s.imu_ok = false;
-            ++s.imu_errs;
+            s.roll = roll;
+            s.pitch = pitch;
+            const float* a = f.imu.accel;
+            s.roll_acc = (atan2f(a[1], a[2]) * kRadToDeg) - s.imu_off[0];
+            s.pitch_acc = (atan2f(-a[0], sqrtf((a[1] * a[1]) + (a[2] * a[2]))) * kRadToDeg) - s.imu_off[1];
         }
+        if (!got) { ++s.imu_errs; }
+        s.ahrs_ok = got;
+        s.imu_gaps = f.imu_gaps;
+        s.imu_gap_max = f.imu_gap_max;
+        s.imu_resets = f.imu_resets;
+        s.imu_rep_hz = f.imu_rep_hz;
+        s.imu_pkt_per_pass = f.imu_pkt_per_pass;
         s.lc = lc;
         memcpy(s.lc_filt, lc_filt, sizeof(lc_filt));
         s.act = as;
@@ -475,15 +1044,42 @@ void taskMain(void*) {
                                           (digitalRead(pins::kAct2EncA) ? 4U : 0U) | (digitalRead(pins::kAct2EncB) ? 8U : 0U));
         s.jog_target = static_cast<int8_t>(jt);
         s.jog_v = jv;
-        if ((now - rate_window_ms) >= 1000U) {
-            const float w = static_cast<float>(now - rate_window_ms) / 1000.0F;
-            s.imu_hz = static_cast<float>(imu_reads) / w;
+        s.home_done = g_home.homed;
+        s.home_active = homingActive();
+        s.home_step = homingStepName();
+        memcpy(s.home_lim, g_home.lim, sizeof(s.home_lim));
+        s.home_max_deg = g_home.max_deg;
+        s.fol_gain = static_cast<float>(g_follow_gain_udeg.load()) * 1e-6F;
+        s.fol_x = fol[0];
+        s.fol_y = fol[1];
+        s.fol_kg = fol[2];
+        s.fol_t[0] = fol[3];
+        s.fol_t[1] = fol[4];
+        memcpy(s.fol_sp, fsp, sizeof(fsp));
+        memcpy(s.fol_u, fu, sizeof(fu));
+        {
+            const uint32_t dt_us = micros() - t_work0;
+            work_us_sum += dt_us;
+            if (dt_us > max_us) { max_us = dt_us; }
+            ++loops;
+        }
+        if ((now - window_ms) >= 1000U) {
+            const float w = static_cast<float>(now - window_ms) / 1000.0F;
+            const float n = static_cast<float>((loops > 0U) ? loops : 1U);
+            s.loop_hz = static_cast<float>(loops) / w;
+            s.work_us = static_cast<float>(work_us_sum) / n;
+            s.max_us = static_cast<float>(max_us);
+            s.sens_hz = f.hz;
+            s.lc_us = f.lc_us;
+            s.imu_us = f.imu_us;
+            s.imu_hz = static_cast<float>(f.imu_count - imu_count0) / w;
+            imu_count0 = f.imu_count;
             for (int i = 0; i < 4; ++i) {
-                s.lc_sps[i] = static_cast<float>(lc_new[i]) / w;
-                lc_new[i] = 0U;
+                s.lc_sps[i] = static_cast<float>(f.lc_count[i] - lc_count0[i]) / w;
+                lc_count0[i] = f.lc_count[i];
             }
-            imu_reads = 0U;
-            rate_window_ms = now;
+            loops = work_us_sum = max_us = 0U;
+            window_ms = now;
         }
         if ((tick % kSampleEveryTicks) == 0U) {
             if (s.next_seq == 0U) { s.next_seq = 1U; }
@@ -524,6 +1120,12 @@ void jog(JogTarget t, float v, uint32_t press) {
     g_jog_target.store(static_cast<int>(t));
 }
 
+void setFollowGain(float deg_per_mm) {
+    if (isnan(deg_per_mm)) { return; }
+    const float g = fmaxf(0.0F, fminf(FOLLOW_GAIN_MAX_DEG_PER_MM, deg_per_mm));
+    g_follow_gain_udeg.store(static_cast<int>(lroundf(g * 1e6F)));
+}
+
 bool command(Cmd c, int arg_i, float arg_f) {
     if (c == kCmdStop) { g_jog_target.store(-1); }   // immediate, before the queue
     const QueuedCmd q{c, arg_i, arg_f};
@@ -531,12 +1133,24 @@ bool command(Cmd c, int arg_i, float arg_f) {
 }
 
 size_t json(char* buf, size_t cap, uint32_t since_seq) {
+    // Copy under the lock, format without it: formatting takes milliseconds and the
+    // 100 Hz control task must never wait that long for the lock. Web task only.
+    static Shared* snap = static_cast<Shared*>(malloc(sizeof(Shared)));   // heap: too big for static DRAM
+    if (snap == nullptr) { return 0U; }
+    {
+        Lock l;
+        memcpy(snap, &g_s, sizeof(Shared));
+    }
     Out o(buf, cap);
-    Lock l;
-    const Shared& s = g_s;
+    const Shared& s = *snap;
     const ActuatorStatus& a = s.act;
     o.add("{\"t\":%lu,\"msg\":\"%s\",\"scan\":\"%s\",\"i2c\":%u,", static_cast<unsigned long>(millis()), s.msg, s.scan,
           s.i2c_pins);
+    o.add("\"loop\":{\"hz\":%.0f,\"work\":%.0f,\"max\":%.0f,\"shz\":%.0f,\"lc\":%.0f,\"imu\":%.0f,\"ahrs\":%d,"
+          "\"racc\":%.2f,\"pacc\":%.2f,\"gaps\":%lu,\"gapmax\":%lu,\"rst\":%lu,\"rep\":%.0f,\"ppp\":%.1f},",
+          jf(s.loop_hz), jf(s.work_us), jf(s.max_us), jf(s.sens_hz), jf(s.lc_us), jf(s.imu_us), s.ahrs_ok ? 1 : 0,
+          jf(s.roll_acc), jf(s.pitch_acc), static_cast<unsigned long>(s.imu_gaps),
+          static_cast<unsigned long>(s.imu_gap_max), static_cast<unsigned long>(s.imu_resets), jf(s.imu_rep_hz), jf(s.imu_pkt_per_pass));
     o.add("\"imu\":{\"ok\":%d,\"name\":\"%s\",\"hz\":%.0f,\"errs\":%lu,\"a\":[%.3f,%.3f,%.3f],"
           "\"g\":[%.2f,%.2f,%.2f],\"m\":[%.1f,%.1f,%.1f],\"mok\":%d,\"roll\":%.2f,\"pitch\":%.2f,\"off\":[%.2f,%.2f],\"mux\":%d,\"addr\":%u,\"mount\":[%d,%d,%d]},",
           s.imu_ok ? 1 : 0, boardImu().name(), jf(s.imu_hz), static_cast<unsigned long>(s.imu_errs), jf(s.acc[0]),
@@ -554,7 +1168,9 @@ size_t json(char* buf, size_t cap, uint32_t since_seq) {
     o.add("]},");
     o.add("\"act\":{\"c\":[%ld,%ld],\"v\":[%.2f,%.2f],\"h\":%d,\"hm\":%d,\"f\":%u,\"jt\":%d,\"jv\":%.2f,\"sc\":%d,\"enc\":%u,"
           "\"cfg\":{\"drv\":\"%s\",\"rc\":%u,\"rd\":%d,\"pd\":%d,\"es\":[%d,%d],\"cpd\":[%.1f,%.1f],\"cap\":%.1f,"
-          "\"lim\":%ld,\"mmpc\":%.5f,\"rev\":[%d,%d]}},",
+          "\"lim\":%ld,\"mmpc\":%.5f,\"rev\":[%d,%d]},"
+          "\"hd\":%d,\"ha\":%d,\"hs\":\"%s\",\"hl\":[[%ld,%ld],[%ld,%ld]],\"hmax\":%.1f,\"hdef\":%.1f,\"hlim\":%.1f,"
+          "\"fl\":{\"g\":%.4f,\"gdef\":%.4f,\"gmax\":%.3f,\"min\":%.1f,\"x\":%.1f,\"y\":%.1f,\"kg\":%.2f,\"t\":[%.2f,%.2f],\"sp\":[%.2f,%.2f],\"u\":[%.2f,%.2f]}},",
           static_cast<long>(a.counts[0]), static_cast<long>(a.counts[1]), jf(a.volts[0]), jf(a.volts[1]),
           a.homed ? 1 : 0, a.homing ? 1 : 0, a.fault, s.jog_target, jf(s.jog_v), s.stall_check ? 1 : 0, s.enc_pins,
           (ACT_DRIVER == ACT_DRIVER_DFR0601) ? "DFR0601" : "IBT-2", static_cast<unsigned>(ACT_ROLL_CHANNEL),
@@ -565,7 +1181,12 @@ size_t json(char* buf, size_t cap, uint32_t since_seq) {
 #else
           1, 1
 #endif
-    );
+          , s.home_done ? 1 : 0, s.home_active ? 1 : 0, (s.home_step != nullptr) ? s.home_step : "",
+          static_cast<long>(s.home_lim[0][0]), static_cast<long>(s.home_lim[0][1]), static_cast<long>(s.home_lim[1][0]),
+          static_cast<long>(s.home_lim[1][1]), jf(s.home_max_deg), HOMING_MAX_TILT_DEG, HOMING_MAX_TILT_LIMIT_DEG,
+          jf(s.fol_gain), PASSIVE_TILT_DEG_PER_MM, FOLLOW_GAIN_MAX_DEG_PER_MM, FOLLOW_MIN_TOTAL_KG, jf(s.fol_x), jf(s.fol_y),
+          jf(s.fol_kg), jf(s.fol_t[0]), jf(s.fol_t[1]), jf(s.fol_sp[0]), jf(s.fol_sp[1]), jf(s.fol_u[0]),
+          jf(s.fol_u[1]));
     // Samples newer than since_seq (at most kMaxSamplesPerReply, oldest first).
     uint32_t first = since_seq + 1U;
     const uint32_t end = s.next_seq;   // exclusive

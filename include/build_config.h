@@ -55,6 +55,11 @@ constexpr float    AHRS_GENERATED_PERIOD_S = 0.005F;  // from pivot_ahrs.c
 static_assert(CONTROL_RATE_HZ % SAMPLE_RATE_HZ == 0U, "sample rate must divide control rate");
 static_assert(CONTROL_RATE_HZ == 200U,
               "pivot_ahrs is generated for 200 Hz; regenerate it before changing CONTROL_RATE_HZ");
+// Bench build (src/bench): everything at one rate, 100 Hz: sensor task (IMU + all four
+// load cells per pass), control tick, AHRS, ADRC. The AHRS runs at 10 ms through
+// AttitudeEstimator::setPeriod (its period fields are read every step); the ADRC
+// takes its step time as an input.
+constexpr uint32_t BENCH_RATE_HZ          = 100U;
 
 constexpr uint32_t NET_TICK_MS            = 10U;   // net_task wake-up (drains sample queue)
 constexpr uint32_t WEB_PUSH_HZ_IDLE       = 20U;
@@ -113,33 +118,54 @@ constexpr uint32_t BLE_START_RETRY_MS     = 5000U; // wait after a failed provis
 constexpr uint32_t I2C_FREQ_HZ            = 400000U;
 constexpr uint8_t  TCA9548A_ADDR          = 0x70U;
 constexpr uint8_t  NAU7802_ADDR           = 0x2AU;
-constexpr uint8_t  LOAD_CELL_MUX_CHANNEL[4] = {0U, 1U, 2U, 3U};  // FL, FR, BL, BR. TODO(pins)
+// Index order FL, FR, BL, BR. Measured on the bench: FL = ch2, FR = ch0, BL = ch3, BR = ch1.
+constexpr uint8_t  LOAD_CELL_MUX_CHANNEL[4] = {2U, 0U, 3U, 1U};  // FL, FR, BL, BR
+// Raw-count sign per cell (same order), so that more load reads as more counts.
+constexpr int8_t   LOAD_CELL_SIGN[4] = {1, 1, -1, 1};           // FL, FR, BL, BR
 constexpr int32_t  NAU7802_SATURATION_COUNTS = 8300000;          // ~99% of 2^23
 constexpr uint32_t LOAD_CELL_TIMEOUT_MS   = 100U;  // no fresh conversion for this long -> fault
 constexpr float    DEFAULT_LC_SCALE_COUNTS_PER_KG = 20000.0F;   // placeholder until calibrated
 
 // ---- IMU (src/hal/imu.cpp). Guide: docs/hardware_bringup.md.
-// The board has an ICM-20948 (accel + gyro + mag). The KiCad sheet's MMA8451 (U4) is
-// out of date; its accelerometer-only driver is kept in case one is ever fitted.
+// The board has a BNO08x (BNO080/085/086: accel + gyro + mag), at 0x4A on mux
+// channel 4 (load cells on 0-3). The ICM-20948 driver is kept for the earlier part; the KiCad sheet's
+// MMA8451 (U4) is out of date, its accelerometer-only driver is kept as well.
 #define IMU_TYPE_MMA8451  1
 #define IMU_TYPE_ICM20948 2
+#define IMU_TYPE_BNO08X   3
 #ifndef IMU_TYPE
-#define IMU_TYPE IMU_TYPE_ICM20948
+#define IMU_TYPE IMU_TYPE_BNO08X
 #endif
 #if IMU_TYPE == IMU_TYPE_MMA8451
 constexpr uint8_t  IMU_I2C_ADDR           = 0x1DU;   // Adafruit breakout default; 0x1C with A tied to GND
-#else
+#elif IMU_TYPE == IMU_TYPE_ICM20948
 constexpr uint8_t  IMU_I2C_ADDR           = 0x69U;   // ICM-20948 AD0 high; 0x68 if AD0 is tied low
+#else
+constexpr uint8_t  IMU_I2C_ADDR           = 0x4AU;   // BNO08x; 0x4B with the ADR/DI pin high
 #endif
-constexpr int8_t   IMU_MUX_CHANNEL        = 1;       // -1: directly on the bus; 0..7: behind that TCA9548A channel
+constexpr int8_t   IMU_MUX_CHANNEL        = 4;       // -1: directly on the bus; 0..7: behind that TCA9548A channel
 // Bench page tilt: complementary filter, gyro short term + accelerometer long term.
 // Time constant: how long the gyro is trusted before gravity pulls it back. With the
 // MMA8451 (gyro 0) it is a plain low-pass, so it is shorter there.
-#if IMU_TYPE == IMU_TYPE_ICM20948
-constexpr float    IMU_TILT_TAU_S         = 0.5F;
-#else
+#if IMU_TYPE == IMU_TYPE_MMA8451
 constexpr float    IMU_TILT_TAU_S         = 0.03F;
+#else
+constexpr float    IMU_TILT_TAU_S         = 0.5F;
 #endif
+// BNO08x only: report interval of accelerometer and gyro and of the magnetometer
+// (only used for IMU_USE_MAG / the page).
+// Bench: 100 Hz. Accel and gyro come as separate SHTP packets of ~1.5 ms each on this
+// bus, so 200 Hz (400 packets/s) took ~60 % of the bus and the bench only ever read
+// ~90 samples/s: the hub's queue backed up and it reset itself whenever the bus was
+// busy (IMU drop-outs). 100 Hz is what the bus can carry with room to spare; the AHRS
+// still steps at 200 Hz with the newest sample.
+#if PIVOT_BENCH
+constexpr uint32_t IMU_BNO_REPORT_US      = 10000U;
+#else
+constexpr uint32_t IMU_BNO_REPORT_US      = 5000U;
+#endif
+constexpr uint32_t IMU_BNO_MAG_REPORT_US  = 50000U;
+constexpr uint32_t IMU_BNO_BATCH_US       = 0U;   // no batching (tried 5 ms: it did not merge packets)
 // Mounting: body axis i (NED: x forward, y right, z down) = sign * chip axis |k| (1 = X, 2 = Y, 3 = Z).
 // Default: chip X toward the front, component side UP (so chip Y points left, chip Z up).
 // Check with the tilt tests in the guide; change only these three numbers.
@@ -199,9 +225,17 @@ constexpr uint32_t ACT_HOME_STILL_MS      = 500U;    // end stop reached = no co
 constexpr uint32_t ACT_HOME_TIMEOUT_MS    = 20000U;  // homing not done -> actuator fault
 
 // Axis mapping. FILL IN after the jog test on the web page (it prints these lines).
-constexpr uint8_t  ACT_ROLL_CHANNEL       = 1U;      // actuator (1 or 2) that tilts ROLL; the other one is PITCH
-constexpr int8_t   ACT_ROLL_DIR           = +1;      // +1: "+" drive tilts roll + (right side down), else -1
-constexpr int8_t   ACT_PITCH_DIR          = +1;      // +1: "+" drive tilts pitch + (front up), else -1
+// Wanted: actuator 1 "+" = right side down, actuator 2 "+" = front down.
+// ACT_MOTOR_SIGN flips which H-bridge pin a "+" drive uses (-1 = swapped, same as
+// swapping the motor wires). Flipping it also needs ACT_ENC_SIGN and ACT_*_DIR flipped
+// for that actuator, so "+" still counts up and the closed loop keeps its sign.
+// Measured: actuator 1 "+" -> pitch -, actuator 2 "+" -> roll -. As mounted, IMU
+// pitch + = LEFT side down and roll + = BACK down (2026-12-12 Follow log: pressing
+// left read pitch + before the motors moved, pressing the back read roll +).
+constexpr int8_t   ACT_MOTOR_SIGN[2]      = {+1, +1};   // actuator 1, 2
+constexpr uint8_t  ACT_ROLL_CHANNEL       = 2U;      // actuator (1 or 2) that tilts ROLL; the other one is PITCH
+constexpr int8_t   ACT_ROLL_DIR           = -1;      // +1: "+" drive tilts roll + (back down), else -1
+constexpr int8_t   ACT_PITCH_DIR          = -1;      // +1: "+" drive tilts pitch + (left side down), else -1
 constexpr int8_t   ACT_ENC_SIGN[2]        = {+1, +1};   // actuator 1, 2: +1 if "+" drive makes the count go up
 // Encoder counts per degree of tilt (jog test: |delta counts / delta angle|). Placeholder:
 // a 200 mm lever arm gives 3.49 mm/deg = 113 counts/deg.
@@ -213,6 +247,20 @@ constexpr float    ACT_ROLL_COUNTS_PER_DEG  = 113.0F;
 constexpr float    ACT_PITCH_COUNTS_PER_DEG = 113.0F;
 #endif
 constexpr uint32_t ACT_JOG_DEADMAN_MS     = 300U;    // jog stops if the page's keep-alive stops for this long
+
+// ---- Bench homing sequence (src/bench/bench_io.cpp, docs/bench_build.md). Starts from a
+// platform levelled by hand: zero load cells + IMU + encoders, tilt each axis to
+// +/- max tilt (IMU) and record the encoder counts there as the limits, back to
+// the centre. Max tilt and speed come from the page.
+constexpr float    HOMING_MAX_TILT_DEG    = 3.0F;    // default on the page
+constexpr float    HOMING_MAX_TILT_LIMIT_DEG = 10.0F; // largest value the page may ask for
+constexpr float    HOMING_MIN_CMD         = 0.55F;   // smallest |u| used when positioning (13.2 V; they need > 12 V)
+constexpr uint32_t HOMING_SETTLE_MS       = 1000U;   // still, before zeroing
+constexpr uint32_t HOMING_MOVE_TIMEOUT_MS = 15000U;  // each tilt / return move
+constexpr int32_t  HOMING_POS_TOL_COUNTS  = 10;      // "at the target" when positioning
+constexpr int32_t  HOMING_FULL_ERR_COUNTS = 100;     // full speed when this far from the target
+constexpr int32_t  HOMING_MIN_TRAVEL_COUNTS = 20;    // the encoder must count at least this much per tilt
+constexpr uint32_t HOMING_IMU_LOST_MS     = 100U;    // no IMU data for this long -> sequence aborted
 
 // ADRC tuning per axis (example numbers from main_loop_example.c). TODO: tune on rig.
 // ADRC_B0 = tilt rate at full command [rad/s] = actuator speed at ACT_VOLT_CAP [mm/s] / lever arm [mm].
@@ -236,6 +284,19 @@ constexpr float    BALANCE_TILT_DEG_PER_MM = 0.05F;
 #define PASSIVE_FOLLOW_COP 1
 #endif
 constexpr float    PASSIVE_TILT_DEG_PER_MM = 0.02F;
+
+// Bench "Follow load" (src/bench/bench_io.cpp): the PASSIVE law above, tilt = gain * CoP
+// (gain set on the page), capped at the homed max tilt, level below FOLLOW_MIN_TOTAL_KG,
+// held by the release ADRC (ADRC_*) on the release AHRS angle. Needs homed; stays
+// inside the homing limits.
+constexpr float    FOLLOW_MIN_TOTAL_KG    = 4.0F;    // below this: level
+constexpr float    FOLLOW_GAIN_MAX_DEG_PER_MM = 0.2F; // largest gain the page may set
+// Physical channel sign: actuator 1 "+" = right side down, actuator 2 "+" = FRONT down
+// (measured: the first guess, back down, was reversed).
+// Checked 2026-12-12 from a Follow log: pressing a side sets a "that side down" target.
+// (If the pressed side still rises, the homed max tilt is below the platform's own
+// sag under the load; see docs/bench_build.md.)
+constexpr int8_t   FOLLOW_CH_SIGN[2]      = {1, -1};  // [0] right down, [1] back down
 
 // DEFERRED safety thresholds: placeholders so the skeleton can check them.
 constexpr float    SAFETY_TILT_FAULT_DEG  = 6.0F;     // TODO(safety)

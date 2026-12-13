@@ -20,22 +20,22 @@ the DFR0601 channels are swapped relative to the sheet, other deviations are mar
                   │ GPIO22 SCL ─┴─ Qwiic TCA9548A mux (0x70)     │
                   │                  ch0 ─ NAU7802 (0x2A) ─ LC FL │
                   │                  ch1 ─ NAU7802 (0x2A) ─ LC FR │
-                  │                  ch1 ─ ICM-20948 (0x69) (!)   │  IMU_MUX_CHANNEL = 1
                   │                  ch2 ─ NAU7802 (0x2A) ─ LC BL │
                   │                  ch3 ─ NAU7802 (0x2A) ─ LC BR │
+                  │                  ch4 ─ BNO08x (0x4A) (!)      │  IMU_MUX_CHANNEL = 4
                   │ 3V3 ── mux 3V3 (Qwiic powers the boards behind it)
                   │                                              │
   DFR0601 ch1 ────┤ GPIO26 ── PWM1                ACTUATOR 1 (M1)│
                   │ GPIO5  ── INA1                               │
                   │ GPIO4  ── INB1   (!) GPIO4 must not also be on GND (sheet draws it there)
-  M1 encoder ─────┤ GPIO32 ── ENC_A  internal pull-up            │
-                  │ GPIO33 ── ENC_B  internal pull-up            │
+  M1 encoder ─────┤ GPIO34 ── ENC_A  input-only: EXTERNAL pull-up│
+                  │ GPIO35 ── ENC_B  input-only: EXTERNAL pull-up│
                   │                                              │
   DFR0601 ch2 ────┤ GPIO25 ── PWM2                ACTUATOR 2 (M2)│
                   │ GPIO18 ── INA2                               │
                   │ GPIO19 ── INB2                               │
-  M2 encoder ─────┤ GPIO34 ── ENC_A  input-only: EXTERNAL pull-up│
-                  │ GPIO35 ── ENC_B  input-only: EXTERNAL pull-up│
+  M2 encoder ─────┤ GPIO32 ── ENC_A  internal pull-up            │
+                  │ GPIO33 ── ENC_B  internal pull-up            │
                   │ GND ── DFR0601 GND, encoder ENC-, mux GND, PSU grounds (common!)
                   │ 5V/VIN ── 5 V PSU (!) not drawn on the sheet: the ESP32 needs a supply
                   └─────────────────────────────────────────────┘
@@ -48,12 +48,13 @@ the DFR0601 channels are swapped relative to the sheet, other deviations are mar
 Things the KiCad sheet gets wrong or leaves open, and what the firmware assumes:
 
 - **(!) DFR0601 pins differ from the sheet:** PWM1 26, INA1 5, INB1 4; PWM2 25, INA2 18,
-  INB2 19; M1 encoder 32/33, M2 encoder 34/35. The sheet ties GPIO4 to GND: that wire must
+  INB2 19; M1 encoder 34/35, M2 encoder 32/33. The sheet ties GPIO4 to GND: that wire must
   go, GPIO4 driven high while on GND is a short.
-- **(!) The IMU is an ICM-20948**, not the MMA8451 drawn on the sheet (which is also not
-  connected there). The firmware expects it on mux channel 1 at 0x69 (`IMU_MUX_CHANNEL`,
-  `IMU_I2C_ADDR`; 0x68 if AD0 is low). It shares channel 1 with a NAU7802 (different
-  address). Directly on SDA/SCL works too: set `IMU_MUX_CHANNEL = -1`.
+- **(!) The IMU is a BNO08x** (BNO080/085/086), not the MMA8451 drawn on the sheet (which
+  is also not connected there). The firmware expects it on mux channel 4 at 0x4A
+  (`IMU_MUX_CHANNEL`, `IMU_I2C_ADDR`; 0x4B with the ADR pin high), on its own channel;
+  the load cells are on channels 0–3. Directly on SDA/SCL works too: set
+  `IMU_MUX_CHANNEL = -1`. The earlier ICM-20948 driver is still there: `IMU_TYPE`.
 - **(!) Ground and supply:** the sheet has no wire from the 24 V `-V` / DFR0601 `P-` to
   the logic GND, and none to the ESP32's 5V/VIN. Both are needed.
 - **Encoder voltage:** ENC+ comes from the DFR0601 VCC. If that is 5 V and the encoder
@@ -73,7 +74,7 @@ Things the KiCad sheet gets wrong or leaves open, and what the firmware assumes:
 |---|---|---|
 | Before power-up | `ACT_SUPPLY_V` | measured supply voltage (duty = V / supply) |
 | | `ACT_VOLT_CAP` | voltage at full command. Start at 12 V, raise to 20 V once everything behaves |
-| | `IMU_TYPE`, `IMU_I2C_ADDR`, `IMU_MUX_CHANNEL` | ICM-20948 at 0x69 on mux channel 1; -1 = directly on the bus |
+| | `IMU_TYPE`, `IMU_I2C_ADDR`, `IMU_MUX_CHANNEL` | BNO08x at 0x4A on mux channel 4; -1 = directly on the bus |
 | | `IMU_BODY_FROM_CHIP` | how the chip is mounted (step 3) |
 | After the IMU check | `IMU_BODY_FROM_CHIP` | fix if a sign/axis is wrong |
 | After the jog test | `ACT_ROLL_CHANNEL`, `ACT_ROLL_DIR`, `ACT_PITCH_DIR`, `ACT_ENC_SIGN`, `ACT_*_COUNTS_PER_DEG` | printed by the page (step 4) |
@@ -84,9 +85,10 @@ Things the KiCad sheet gets wrong or leaves open, and what the firmware assumes:
 
 ## 3. IMU check (first, everything else depends on it)
 
-The ICM-20948 is read every control tick (200 Hz, the rate the generated AHRS needs):
-gyro 220 Hz, accel 225 Hz (rate dividers 4), 51 Hz digital low-pass, mag 100 Hz. The
-driver converts to what the AHRS expects: NED body axes (x forward, y right, z down),
+The BNO08x is polled every control tick (200 Hz, the rate the generated AHRS needs). Its
+sensor hub sends accelerometer and calibrated gyroscope reports at 200 Hz
+(`IMU_BNO_REPORT_US`) and the uncalibrated magnetometer at 20 Hz; the hub's own fused
+orientation is not used. The driver converts to what the AHRS expects: NED body axes (x forward, y right, z down),
 accel as the gravity vector (level and still = (0, 0, +9.81)), gyro rad/s, mag µT.
 
 `IMU_BODY_FROM_CHIP = {+1, -2, -3}` means: body x = chip X, body y = −chip Y,
@@ -230,7 +232,7 @@ logged recording) is more accurate; its offset and matrix go into the same const
 
 ## 9. Files
 
-- `src/hal/imu.cpp`: ICM-20948 driver (Adafruit ICM20X library), axis mapping, mag.
+- `src/hal/imu.cpp`: BNO08x driver (Adafruit BNO08x library), ICM-20948 / MMA8451 drivers, axis mapping, mag.
 - `src/hal/actuators.cpp`: IBT-2 driver: PWM (LEDC, 20 kHz), encoders (PCNT, x4),
   homing, soft limits, stall, watchdog. The simulator variant is in the same file.
 - `src/control/control_task.cpp`: jog, encoder-mode calibration sweep.

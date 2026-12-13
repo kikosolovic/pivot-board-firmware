@@ -1,4 +1,4 @@
-// IMU interface. A real 9-axis IMU is used (decision 24): ICM-20948 (src/hal/imu.cpp).
+// IMU interface. A real 9-axis IMU is used (decision 24): BNO08x (src/hal/imu.cpp, IMU_TYPE).
 //
 // pivot_ahrs (lib/control) needs accel + gyro + MAGNETOMETER, in MATLAB
 // ahrsfilter conventions, NED body frame (x forward, y right, z down):
@@ -26,6 +26,12 @@ public:
     // Last magnetometer reading in the CHIP frame, uT, before calibration and
     // mounting rotation (for the web page's magnetometer calibration). false if none.
     virtual bool rawMag(float /*out*/[3]) const { return false; }
+    // Times the sensor restarted on its own since begin() (BNO08x hub reset). Diagnostics.
+    virtual uint32_t selfResets() const { return 0U; }
+    // Sensor reports received since begin (all kinds). Diagnostics: reports per second.
+    virtual uint32_t reportCount() const { return 0U; }
+    // SHTP packets read since begin, including empty polls. Diagnostics.
+    virtual uint32_t packetReads() const { return 0U; }
 };
 
 // Placeholder until the IMU part is chosen: reports a level, still board.

@@ -1,6 +1,6 @@
 // Bench web server: one page (web_src/bench.html -> LittleFS /bench.html.gz) and
 //   GET  /api/b?s=<seq>          status + graph samples newer than seq
-//   POST /api/jog   t=0..3 v=-1..1   hold-to-move (repeat < ACT_JOG_DEADMAN_MS)
+//   POST /api/jog   t=0..4 v=-1..1 [g=deg/mm]   hold-to-move (repeat < ACT_JOG_DEADMAN_MS); t=4 follow load
 //   POST /api/cmd   c=<name> [cell=0..3] [kg=..]
 #include <ESPAsyncWebServer.h>
 #include <LittleFS.h>
@@ -52,13 +52,19 @@ void onData(AsyncWebServerRequest* r) {
 }
 
 void onJog(AsyncWebServerRequest* r) {
+    // g alone: only set the follow-load gain (does not touch a running jog / follow).
+    if (r->hasParam("g", true)) { bench_io::setFollowGain(r->getParam("g", true)->value().toFloat()); }
+    if (r->hasParam("g", true) && !r->hasParam("t", true)) {
+        r->send(200, "text/plain", "ok");
+        return;
+    }
     if (!r->hasParam("t", true) || !r->hasParam("v", true)) {
         r->send(400, "text/plain", "need t and v");
         return;
     }
     const long t = r->getParam("t", true)->value().toInt();
-    if ((t < 0) || (t > 3)) {
-        r->send(400, "text/plain", "t must be 0..3");
+    if ((t < 0) || (t > 4)) {
+        r->send(400, "text/plain", "t must be 0..4");
         return;
     }
     const uint32_t press =
