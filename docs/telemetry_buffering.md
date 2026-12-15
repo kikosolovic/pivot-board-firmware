@@ -1,5 +1,7 @@
 # Telemetry path and buffering
 
+> **Out of date in parts:** this page describes the v1 release (200 Hz `control_task`, wire v1, old pages). The current release is described in [release_v2.md](release_v2.md) and [protocol.md](protocol.md).
+
 ## The path of one sample
 
 ```mermaid

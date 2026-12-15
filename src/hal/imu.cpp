@@ -182,6 +182,15 @@ private:
     float raw_mag_[3] = {0.0F, 0.0F, 0.0F};
 };
 #elif IMU_TYPE == IMU_TYPE_BNO08X
+// The Adafruit SH-2 library's sh2_close() calls shtp_close(NULL) when the last
+// sh2_open() failed before opening SHTP, and crashes (IMU re-init after a dropout).
+// Linked with -Wl,--wrap=shtp_close (platformio.ini): skip the close when there is
+// no SHTP instance.
+extern "C" void __real_shtp_close(void* instance);
+extern "C" void __wrap_shtp_close(void* instance) {
+    if (instance != nullptr) { __real_shtp_close(instance); }
+}
+
 // ============================================================== BNO08x
 // Hillcrest/CEVA SH-2 sensor hub over I2C (Adafruit BNO08x library). The hub sends
 // reports by itself at the configured intervals; read() drains what has arrived.

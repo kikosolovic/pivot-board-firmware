@@ -1,4 +1,4 @@
-// Deterministic RNG so a disruption session can be replayed from its seed.
+// Deterministic RNG so a disturbance session can be replayed from its seed.
 #pragma once
 
 #include <stdint.h>

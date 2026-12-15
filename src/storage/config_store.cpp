@@ -33,15 +33,10 @@ void readRest(Preferences& p, PivotConfig* c) {
     if (p.getBytesLength("lc_scale") == sizeof(c->lc_scale)) { (void)p.getBytes("lc_scale", c->lc_scale, sizeof(c->lc_scale)); }
     c->imu_off_roll = p.getFloat("imu_off_roll", 0.0F);
     c->imu_off_pitch = p.getFloat("imu_off_pitch", 0.0F);
-    if (p.getBytesLength("sweep_cal") == sizeof(c->sweep_cal)) { (void)p.getBytes("sweep_cal", &c->sweep_cal, sizeof(c->sweep_cal)); }
-    if (p.getBytesLength("disrupt_prof") == sizeof(c->disrupt_profile)) {
-        DisruptionProfile d{};
-        (void)p.getBytes("disrupt_prof", &d, sizeof(d));
-        if (disruptionProfileValid(d)) { c->disrupt_profile = d; }
-    }
     c->ble_boot_window_min = p.getUShort("ble_boot_min", c->ble_boot_window_min);
     c->wifi_fail_min = p.getUShort("wifi_fail_min", c->wifi_fail_min);
     c->web_debug = p.getBool("web_debug", c->web_debug) || (PIVOT_WEB_DEBUG_FORCED != 0);
+    c->net_secure = p.getBool("net_secure", c->net_secure);
 }
 
 }  // namespace
@@ -120,43 +115,35 @@ void clearCredentials() {
     g_cfg.server_host[0] = '\0';
 }
 
-void saveCalibration(const CalResult& cal) {
-    Lock l;
-    Preferences p;
-    if (!p.begin(NVS_NAMESPACE, false)) { return; }
-    (void)p.putBytes("lc_tare", cal.lc_tare, sizeof(cal.lc_tare));
-    (void)p.putFloat("imu_off_roll", cal.imu_off_roll);
-    (void)p.putFloat("imu_off_pitch", cal.imu_off_pitch);
-    if (cal.sweep.valid != 0U) { (void)p.putBytes("sweep_cal", &cal.sweep, sizeof(cal.sweep)); }
-    p.end();
-    memcpy(g_cfg.lc_tare, cal.lc_tare, sizeof(g_cfg.lc_tare));
-    g_cfg.imu_off_roll = cal.imu_off_roll;
-    g_cfg.imu_off_pitch = cal.imu_off_pitch;
-    if (cal.sweep.valid != 0U) { g_cfg.sweep_cal = cal.sweep; }
-}
-
-void saveSensorCal(const float lc_tare[4], const float lc_scale[4], float imu_off_roll, float imu_off_pitch) {
+void saveLoadCal(const float lc_tare[4], const float lc_scale[4]) {
     Lock l;
     Preferences p;
     if (!p.begin(NVS_NAMESPACE, false)) { return; }
     (void)p.putBytes("lc_tare", lc_tare, sizeof(g_cfg.lc_tare));
     (void)p.putBytes("lc_scale", lc_scale, sizeof(g_cfg.lc_scale));
-    (void)p.putFloat("imu_off_roll", imu_off_roll);
-    (void)p.putFloat("imu_off_pitch", imu_off_pitch);
     p.end();
     memcpy(g_cfg.lc_tare, lc_tare, sizeof(g_cfg.lc_tare));
     memcpy(g_cfg.lc_scale, lc_scale, sizeof(g_cfg.lc_scale));
+}
+
+void saveImuLevel(float imu_off_roll, float imu_off_pitch) {
+    Lock l;
+    Preferences p;
+    if (!p.begin(NVS_NAMESPACE, false)) { return; }
+    (void)p.putFloat("imu_off_roll", imu_off_roll);
+    (void)p.putFloat("imu_off_pitch", imu_off_pitch);
+    p.end();
     g_cfg.imu_off_roll = imu_off_roll;
     g_cfg.imu_off_pitch = imu_off_pitch;
 }
 
-void saveDisruption(const DisruptionProfile& d) {
+void saveNetSecure(bool on) {
     Lock l;
     Preferences p;
     if (!p.begin(NVS_NAMESPACE, false)) { return; }
-    (void)p.putBytes("disrupt_prof", &d, sizeof(d));
+    (void)p.putBool("net_secure", on);
     p.end();
-    g_cfg.disrupt_profile = d;
+    g_cfg.net_secure = on;
 }
 
 void saveWebDebug(bool on) {

@@ -1,6 +1,7 @@
 #include "net/wifi_mgr.h"
 
 #include <ESPmDNS.h>
+#include <NetBIOS.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
 #include <string.h>
@@ -25,17 +26,29 @@ void addHttpService() {
     }
 }
 
-// Started once, on the first connect. The IDF mDNS responder follows the STA
-// netif across reconnects, so it is not restarted when Wi-Fi drops.
+bool g_nbns_up = false;
+
+// (Re)started on every connect: after a Wi-Fi drop (or a connect that happened while
+// BLE provisioning owned the STA) the responder does not always announce again, and
+// pivot.local stopped resolving. Also answers NetBIOS, so Windows finds http://pivot/
+// even where the network drops multicast (mDNS).
 void startMdns() {
-    if (g_mdns_up) { return; }
+    if (g_mdns_up) {
+        MDNS.end();
+        g_mdns_up = false;
+    }
     if (!MDNS.begin(MDNS_HOSTNAME)) {
         LOGW(TAG, "mDNS start failed");
-        return;
+    } else {
+        MDNS.setInstanceName("PIVOT board");
+        g_mdns_up = true;
+        LOGI(TAG, "mDNS: %s.local", MDNS_HOSTNAME);
+        addHttpService();
     }
-    g_mdns_up = true;
-    LOGI(TAG, "mDNS: %s.local", MDNS_HOSTNAME);
-    addHttpService();
+    if (!g_nbns_up) {
+        g_nbns_up = NBNS.begin(MDNS_HOSTNAME);
+        if (g_nbns_up) { LOGI(TAG, "NetBIOS: %s", MDNS_HOSTNAME); }
+    }
 }
 }  // namespace
 

@@ -4,40 +4,33 @@
 
 namespace codec {
 
-namespace {
-void putF32(uint8_t* p, float f) {
-    uint32_t u = 0U;
-    memcpy(&u, &f, sizeof(u));
-    putU32(p, u);
-}
-float getF32(const uint8_t* p) {
-    const uint32_t u = getU32(p);
-    float f = 0.0F;
-    memcpy(&f, &u, sizeof(f));
-    return f;
-}
-}  // namespace
 
 void packSample(const wire::Sample& s, uint8_t out[sizeof(wire::Sample)]) {
     putU64(&out[0], s.t_us);
     putU32(&out[8], s.seq);
-    for (uint32_t i = 0U; i < 4U; ++i) { putF32(&out[12U + (4U * i)], s.lc[i]); }
-    putU16(&out[28], static_cast<uint16_t>(s.roll));
-    putU16(&out[30], static_cast<uint16_t>(s.pitch));
-    out[32] = s.actuator;
-    out[33] = s.mode;
-    putU16(&out[34], s.flags);
+    putU16(&out[12], static_cast<uint16_t>(s.cop_x));
+    putU16(&out[14], static_cast<uint16_t>(s.cop_y));
+    putU16(&out[16], static_cast<uint16_t>(s.roll));
+    putU16(&out[18], static_cast<uint16_t>(s.pitch));
+    putU16(&out[20], static_cast<uint16_t>(s.dist_x));
+    putU16(&out[22], static_cast<uint16_t>(s.dist_y));
+    out[24] = s.op_state;
+    out[25] = s.difficulty;
+    putU16(&out[26], s.flags);
 }
 
 void unpackSample(const uint8_t in[sizeof(wire::Sample)], wire::Sample* s) {
     s->t_us = getU64(&in[0]);
     s->seq = getU32(&in[8]);
-    for (uint32_t i = 0U; i < 4U; ++i) { s->lc[i] = getF32(&in[12U + (4U * i)]); }
-    s->roll = static_cast<int16_t>(getU16(&in[28]));
-    s->pitch = static_cast<int16_t>(getU16(&in[30]));
-    s->actuator = in[32];
-    s->mode = in[33];
-    s->flags = getU16(&in[34]);
+    s->cop_x = static_cast<int16_t>(getU16(&in[12]));
+    s->cop_y = static_cast<int16_t>(getU16(&in[14]));
+    s->roll = static_cast<int16_t>(getU16(&in[16]));
+    s->pitch = static_cast<int16_t>(getU16(&in[18]));
+    s->dist_x = static_cast<int16_t>(getU16(&in[20]));
+    s->dist_y = static_cast<int16_t>(getU16(&in[22]));
+    s->op_state = in[24];
+    s->difficulty = in[25];
+    s->flags = getU16(&in[26]);
 }
 
 void packHeader(const wire::Header& h, uint8_t out[sizeof(wire::Header)]) {
@@ -86,7 +79,7 @@ size_t encodeMessage(const uint8_t* key, size_t key_len, uint8_t msg_type, uint3
 
 bool verifyMessage(const uint8_t* key, size_t key_len, const uint8_t* buf, size_t len,
                    wire::Header* hdr) {
-    if (len < wire::kLivePacketSize1) { return false; }
+    if (len < wire::messageSize(1U)) { return false; }
     wire::Header h{};
     h.version = buf[0];
     h.msg_type = buf[1];
@@ -135,6 +128,22 @@ size_t buildPong(uint8_t out[kPongFrameLen], uint64_t t1, uint64_t t2, uint64_t 
     putU64(&out[13], t2);
     putU64(&out[21], t3);
     return kPongFrameLen;
+}
+
+size_t buildStatus(uint8_t out[kStatusFrameLen], const wire::StatusPayload& st) {
+    frameHeader(out, wire::kFrameStatus, sizeof(wire::StatusPayload));
+    uint8_t* p = &out[wire::kFrameHeaderLen];
+    putU32(&p[0], st.poll_id);
+    p[4] = st.op_state;
+    putU16(&p[5], st.fault);
+    putU32(&p[7], st.uptime_s);
+    p[11] = static_cast<uint8_t>(st.rssi_dbm);
+    p[12] = st.stream_on;
+    putU16(&p[13], st.unacked);
+    putU32(&p[15], st.last_acked_seq);
+    putU16(&p[19], st.free_heap_kb);
+    putU16(&p[21], st.fw);
+    return kStatusFrameLen;
 }
 
 }  // namespace codec

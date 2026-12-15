@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PIVOT bench</title>
+<title>PIVOT</title>
 <style>
   :root {
     --bg: #f4f5f7; --card: #fff; --fg: #1b1f24; --mut: #667085; --line: #e3e6ea;
@@ -55,16 +55,71 @@
   .charts { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); }
   .tilt { display: flex; gap: 24px; }
   button:disabled { opacity: .4; cursor: not-allowed; }
+  .badge { font-size: 12px; padding: 2px 8px; border-radius: 10px; background: var(--line); font-weight: 600; }
+  .badge.fault { background: #fee2e2; color: #7f1d1d; } .badge.run { background: #dbeafe; color: #1e3a8a; }
+  .badge.cal { background: #fef3c7; color: #78350f; }
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 3px 12px; font-size: 13px; font-variant-numeric: tabular-nums; }
+  .kv b { font-weight: 500; color: var(--mut); }
+  button.on { background: var(--acc); color: #fff; border-color: var(--acc); }
+  button.lv { min-width: 36px; }
 </style>
 </head>
 <body>
 <header>
-  <h1>PIVOT bench</h1>
+  <h1>PIVOT</h1>
   <span id="conn">connecting…</span>
+  <span id="opbadge" class="badge">–</span>
   <span id="msg"></span>
   <button class="stop" id="stopall" title="Esc">STOP</button>
 </header>
 <main>
+
+<section class="wide" id="sesscard">
+  <h2>Session <small>op state, safety and the game server (wire v2)</small></h2>
+  <div class="acts">
+    <div class="act">
+      <h3>Board</h3>
+      <div class="kv">
+        <b>op state</b><span id="s_op">–</span>
+        <b>fault</b><span id="s_fault">–</span>
+        <b>drive</b><span id="s_why">–</span>
+        <b>target</b><span id="s_t">–</span>
+        <b>wire tilt</b><span id="s_w">–</span>
+        <b>disturbance</b><span id="s_dist">–</span>
+        <b>samples</b><span id="s_seq">–</span>
+      </div>
+      <div class="row">
+        <b>Mode</b>
+        <button class="sm" data-m="server" title="follow the game server's STATE">Server</button>
+        <button class="sm" data-m="off" title="no session drive (STOP sets this)">Off</button>
+        <button class="sm" data-m="passive" title="follow the person's CoP">Passive</button>
+        <button class="sm" data-m="active" title="disturbances at the level below">Active</button>
+      </div>
+      <div class="row">
+        <b>Level</b>
+        <button class="lv" data-l="1">1</button><button class="lv" data-l="2">2</button><button class="lv" data-l="3">3</button><button class="lv" data-l="4">4</button><button class="lv" data-l="5">5</button>
+        <span class="mut" id="s_lvlinfo"></span>
+      </div>
+      <div class="row"><button id="s_clear">Clear fault</button>
+        <span class="mut">Server = the game server's STATE decides. Passive / Active run here without it. Needs homed. Jog, Follow and Home always take priority; STOP sets Off.</span></div>
+    </div>
+    <div class="act" id="netcard">
+      <h3>Game server <small class="mut" id="n_host"></small></h3>
+      <div class="kv">
+        <b>link</b><span id="n_conn">–</span>
+        <b>security</b><span id="n_sec">–</span>
+        <b>STATE</b><span id="n_state">–</span>
+        <b>clock</b><span id="n_clock">–</span>
+        <b>buffer</b><span id="n_buf">–</span>
+        <b>traffic</b><span id="n_traffic">–</span>
+        <b>Wi-Fi</b><span id="n_wifi">–</span>
+        <b>last error</b><span id="n_err">–</span>
+      </div>
+      <div class="row"><button id="n_tls">Use TLS</button><button id="n_plain">Use plain TCP</button>
+        <span class="mut">TLS: certificate checked for pivot.donatotvos.com, LIVE AES-GCM. Plain: bench server, LIVE HMAC.</span></div>
+    </div>
+  </div>
+</section>
 
 <section>
   <h2>Actuators <small id="drv"></small></h2>
@@ -159,7 +214,7 @@
     Known weight <input type="number" id="kg" value="10" step="0.1"> kg
     <button id="sct">on platform → scale all</button></div>
   <div class="row">… or on one cell: <button data-cell="0">FL</button><button data-cell="1">FR</button><button data-cell="2">BL</button><button data-cell="3">BR</button></div>
-  <div class="row"><button id="save">Save to board</button><span class="mut">stores tare, scale and IMU level in NVS; the release firmware uses them</span></div>
+  <div class="row"><button id="save">Save to board</button><span class="mut">stores tare and scale in NVS (the IMU level is saved by its own button)</span></div>
 </section>
 
 <section class="wide">
@@ -282,8 +337,45 @@ poll();
 
 function f(v, n) { return (v === undefined || v === null) ? '–' : Number(v).toFixed(n); }
 
+function renderSession(d) {
+  const s = d.sess, n = d.net;
+  if (!s) { $('sesscard').style.display = 'none'; return; }
+  const ob = $('opbadge');
+  ob.textContent = s.op;
+  ob.className = 'badge' + (s.op === 'FAULT' ? ' fault' : (s.op === 'ACTIVE' || s.op === 'PASSIVE') ? ' run' : s.op === 'CALIBRATING' ? ' cal' : '');
+  $('s_op').textContent = s.op + (s.stream ? ' · stream on, ' + (s.mode === 1 ? 'active' : 'passive') + (s.diff ? ', difficulty ' + s.diff : '') : ' · stream off');
+  $('s_fault').innerHTML = s.fault ? '<span class="bad">' + s.fname + '</span>' + (s.fnow !== 'none' ? ' (now: ' + s.fnow + ')' : ' (cleared condition, press Clear)')
+    : (s.fnow !== 'none' ? '<span class="warn">' + s.fnow + '</span>' : '<span class="ok">none</span>');
+  $('s_clear').disabled = !s.fault;
+  const ctlName = ['server', 'off', 'passive', 'active'][s.ctl];
+  document.querySelectorAll('button[data-m]').forEach((b) => b.classList.toggle('on', b.dataset.m === ctlName));
+  document.querySelectorAll('button.lv').forEach((b) => b.classList.toggle('on', Number(b.dataset.l) === s.lvl));
+  const maxbw = [0, 8, 16, 24, 32, 40][s.lvl] || 0;
+  const umax = [60, 60, 70, 80, 90, 100][s.lvl] || 60;
+  $('s_lvlinfo').textContent = 'level ' + s.lvl + ': offsets up to ±' + maxbw + ' % body weight per cell, speed up to ' + umax + ' %' +
+    (s.ctl === 0 ? ' (used when you pick Active; in Server mode the server sets the difficulty)' : '') + (s.held ? ' · holding (on target)' : '');
+  $('s_why').innerHTML = (s.drive ? '<span class="ok">' : '<span class="mut">') + s.why + '</span>';
+  $('s_t').textContent = 'right down ' + f(s.t[0], 2) + '°, back down ' + f(s.t[1], 2) + '°';
+  $('s_w').textContent = 'roll ' + f(s.wr, 2) + '° (right down +), pitch ' + f(s.wp, 2) + '° (front down +)';
+  $('s_dist').textContent = 'x ' + f(s.dist[0], 1) + ' mm, y ' + f(s.dist[1], 1) + ' mm · FL/FR/BL/BR ' + s.off.map(v => f(v, 1)).join(' / ') + ' %BW';
+  $('s_seq').textContent = 'seq ' + s.seq + ', queue drops ' + s.drops + ', loop overruns ' + s.ovr + (s.sync ? ', clock synced' : ', clock NOT synced');
+  if (!n || !n.on) { $('netcard').style.display = 'none'; return; }
+  $('netcard').style.display = '';
+  $('n_host').textContent = n.host || '(no server set)';
+  $('n_conn').innerHTML = (n.reg ? '<span class="ok">registered</span>' : '<span class="warn">' + n.conn + '</span>') + ' · reconnects ' + n.rc;
+  $('n_sec').textContent = n.secure ? 'TLS + AES-GCM LIVE' + (n.key ? ' (key set)' : '') : 'plain TCP + HMAC LIVE (bench)';
+  $('n_tls').disabled = !!n.secure; $('n_plain').disabled = !n.secure;
+  $('n_state').textContent = n.reg ? ('stream ' + (n.stream ? 'on' : 'off') + ', ' + (n.mode === 1 ? 'active' : 'passive') + ', difficulty ' + n.diff + ', batch ' + n.batch + ' ms') : '–';
+  $('n_clock').textContent = (n.sync ? 'synced to the server' : 'not synced (no PING yet)') + ' · wall clock ' + (n.time ? 'set (SNTP)' : 'not set');
+  $('n_buf').textContent = n.unacked + ' / ' + n.cap + ' unacked · last ACK ' + n.ack;
+  $('n_traffic').textContent = n.pps + ' LIVE pkt/s · ' + n.batches + ' batches · ' + n.pings + ' pings · ' + n.cmds + ' cmds · ' + n.status + ' status polls';
+  $('n_wifi').textContent = (n.wifi ? 'up, ' + n.rssi + ' dBm' : 'down') + (n.creds ? '' : ' · no credentials') + ' · heap ' + Math.round(n.heap / 1024) + ' KB';
+  $('n_err').textContent = n.err || '–';
+}
+
 function render(d) {
   $('msg').textContent = d.msg || '';
+  renderSession(d);
   $('scanout').textContent = d.scan || '–';
   const il = (b, n) => (d.i2c & b ? '<b class="ok">' + n + ' 1</b>' : '<b class="bad">' + n + ' 0 (LOW)</b>');
   $('i2clive').innerHTML = il(1, 'SDA (GPIO21)') + ' &nbsp; ' + il(2, 'SCL (GPIO22)');
@@ -427,6 +519,17 @@ function followOff() {
 $('follow').onclick = () => { if (followTimer) followOff(); else followOn(); };
 $('fgain').onchange = () => post('/api/jog', { g: fgain().toFixed(4) });
 document.addEventListener('visibilitychange', () => { if (document.hidden) followOff(); });
+$('s_clear').onclick = () => cmd('clear');
+document.querySelectorAll('button[data-m]').forEach((b) => { b.onclick = () => cmd('session', { m: b.dataset.m }); });
+document.querySelectorAll('button.lv').forEach((b) => {
+  b.onclick = () => {
+    const cur = last && last.sess ? ['server', 'off', 'passive', 'active'][last.sess.ctl] : 'server';
+    cmd('session', { m: cur, l: b.dataset.l });
+  };
+});
+$('n_tls').onclick = () => cmd('secure', { on: 1 });
+$('n_plain').onclick = () => cmd('secure', { on: 0 });
+
 function stopAll() { idRun = null; followOff(); jogStop(); cmd('stop'); }
 $('stopall').onclick = stopAll;
 $('home').onclick = () => cmd('home', { cell: Math.round(speed() * 1000), kg: $('hmax').value });

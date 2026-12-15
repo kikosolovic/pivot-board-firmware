@@ -1,7 +1,8 @@
-// Network task, core 0, medium priority, 10 ms tick:
-//   connectivity SM + BLE policy, gateway client, sample queue -> ring buffer +
-//   UDP live packets, event queue -> event buffer, OTA trigger, NVS writes,
-//   web debug push.
+// Network task (release build), core 0, 10 ms tick:
+//   connectivity SM + BLE provisioning policy, SNTP (TLS certificate dates),
+//   gateway client (wire v2, TLS or plain), sample queue -> ring buffer (while the
+//   server has stream_on) + UDP LIVE, event queue -> EVENT frames, and the web page
+//   (started once BLE has released its memory).
 #pragma once
 
 #include <stdint.h>

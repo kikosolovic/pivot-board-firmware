@@ -2,6 +2,6 @@
 
 #include <stdint.h>
 
-// Sent in HELLO (u16). Bump on every release that goes out over OTA.
-constexpr uint16_t FW_VERSION = 1;
-#define FW_VERSION_STRING "0.1.0"
+// Sent in HELLO and STATUS (u16). 0x0200: wire format v2 (networking simulator).
+constexpr uint16_t FW_VERSION = 0x0200U;
+#define FW_VERSION_STRING "0.2.0"

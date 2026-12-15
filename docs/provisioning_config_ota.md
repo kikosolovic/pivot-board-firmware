@@ -1,5 +1,7 @@
 # Provisioning, configuration and OTA
 
+> **Out of date in parts:** this page describes the v1 release (200 Hz `control_task`, wire v1, old pages). The current release is described in [release_v2.md](release_v2.md) and [protocol.md](protocol.md).
+
 ## BLE provisioning (`src/net/ble_prov.*`)
 
 This uses Espressif's provisioning manager over BLE with security 1 (proof of possession). Arduino-ESP32

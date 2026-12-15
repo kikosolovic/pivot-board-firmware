@@ -1,7 +1,9 @@
-// Inter-core plumbing. All queues are statically allocated at boot.
-//   core 1 -> core 0 : samples (36 B), events (EVENT payloads)
-//   core 0 -> core 1 : commands
-// The control task never blocks on these: full queue -> drop + flag.
+// Plumbing between the control core (core 1, src/bench/bench_io.cpp) and the
+// network task (core 0, src/net/net_task.cpp). Queues are statically allocated.
+//   core 1 -> core 0 : samples (28 B, 100 Hz), events (EVENT payloads)
+//   core 0 -> core 1 : server commands (CALIBRATE, CLEAR_FAULT)
+// The control core never blocks on these: full queue -> drop + flag.
+// In the bench build (no network task) nothing is initialised and the posts are no-ops.
 #pragma once
 
 #include <atomic>
@@ -9,95 +11,66 @@
 #include <freertos/queue.h>
 
 #include "app/events.h"
-#include "calibration/calibration.h"
-#include "telemetry/event_buffer.h"
-#include "telemetry/sample.h"
+#include "protocol/wire_format.h"
 
 namespace ipc {
 
+// Command + event queues (static). The sample queue (SAMPLE_QUEUE_DEPTH x 28 B, ~11 KB
+// heap) comes later, from allocSampleQueue(): BLE provisioning needs that heap at boot.
 void init();
+void allocSampleQueue();   // net task, once BLE has released its memory
+bool ready();
 
 QueueHandle_t sampleQueue();
 QueueHandle_t commandQueue();
 QueueHandle_t eventQueue();
 
-// Non-blocking post from core 1. Returns false if the queue was full.
-bool postSample(const Sample& s);
+// Non-blocking post from core 1. Returns false if the queue was full (or no queues).
+bool postSample(const wire::Sample& s);
 bool postEvent(const EventRecord& e);
-// From core 0 (may block briefly).
+// From core 0.
 bool postCommand(const Command& c);
 
-// Shared state readable from both cores.
+// Session settings from the server's STATE (core 0 writes, core 1 reads).
+extern std::atomic<bool> g_stream_on;
+extern std::atomic<uint8_t> g_mode;         // wire::Mode
+extern std::atomic<uint8_t> g_difficulty;   // 0 none, 1..5
+
+// Board state (core 1 writes, core 0 reads).
 extern std::atomic<uint8_t> g_op_state;     // OpState
-extern std::atomic<uint8_t> g_conn_state;   // ConnState
+extern std::atomic<uint16_t> g_fault;       // FaultCode latched (0 = none)
 extern std::atomic<uint32_t> g_last_seq;    // seq of the newest sample produced
-extern std::atomic<bool> g_streaming;       // STATE.stream_on
+extern std::atomic<uint8_t> g_conn_state;   // ConnState (core 0)
 
-// Snapshot for the web debug page (written by core 1 at 100 Hz).
-struct DebugSnapshot {
-    Sample sample;
-    int32_t raw[4];
-    float offsets_pct[4];
-    float u_roll;
-    float u_pitch;
-    float sp_roll_deg;
-    float sp_pitch_deg;
-    float cop_x_mm;
-    float cop_y_mm;
-    bool cop_valid;
-    uint16_t fault;
-    uint32_t loop_us_last;
-    uint32_t loop_us_max;
-    uint32_t overruns;
-    uint32_t sample_drops;
-    // AHRS output as the filter gives it (before the calibrated level offsets).
-    float ahrs_euler_deg[3];   // roll, pitch, yaw
-    float ahrs_rate_dps[3];    // bias-corrected body rates
-    // ADRC, roll / pitch. Meaningful only while bal_enabled.
-    bool bal_enabled;
-    float bal_meas_deg[2];     // y: measured tilt fed to the controller (offsets removed)
-    float bal_est_deg[2];      // ESO x1
-    float bal_dist_dps[2];     // ESO x2
-    // Disruption generator: 0 off (not ACTIVE/PAUSED), 1 measuring body weight,
-    // 2 paused (nobody on the board, fault or PAUSED), 3 resting, 4 pushing.
-    uint8_t dist_state;
-    float body_kg;             // averaged body weight (0 until measured)
-    float dist_max_pct;        // profile limit per cell
-    // Actuators by physical channel (actuator 1, 2): bring-up / jog page.
-    int32_t act_counts[2];
-    float act_volts[2];
-    bool act_homed;
-    bool act_homing;
-    uint8_t act_fault;         // ActFault
-    bool jog_active;
-    // IMU as fed to the AHRS (body frame, AHRS conventions) + raw chip-frame mag.
-    float imu_accel[3];
-    float imu_gyro[3];
-    float imu_mag[3];
-    float imu_mag_raw[3];
-    bool imu_mag_raw_ok;
+// Network status for the web page (core 0 writes, web task reads).
+struct NetStatus {
+    bool present;           // release build: a network task exists
+    bool secure;            // TLS + AES-GCM LIVE (else plain TCP + HMAC LIVE)
+    bool has_creds;
+    bool wifi_up;
+    bool registered;
+    bool stream_on;
+    bool key_set;           // secure: STATE carried a live key
+    bool clock_synced;      // epoch from the first PING
+    bool time_valid;        // SNTP wall clock (needed for TLS certificate dates)
+    uint8_t mode;
+    uint8_t difficulty;
+    uint16_t batch_ms;
+    int8_t rssi;
+    char host[48];
+    char last_err[64];
+    uint32_t reconnects;
+    uint32_t unacked;
+    uint32_t ring_cap;
+    int64_t last_ack;
+    uint32_t udp_pps;
+    uint32_t batches;
+    uint32_t cmds;
+    uint32_t status_replies;
+    uint32_t pings;
+    uint32_t free_heap;
 };
-void writeSnapshot(const DebugSnapshot& s);
-DebugSnapshot readSnapshot();
-
-// NVS writes requested by core 1 are performed by net_task on core 0 so the
-// control loop never waits on flash.
-void requestSaveCalibration(const CalResult& cal);
-void requestSaveDisruption(const DisruptionProfile& p);
-// Called by net_task: performs pending writes.
-void servicePersist();
-
-// Jog (web page, core 0 -> control task). Per physical actuator (0 = actuator 1),
-// normalised -1..1. A jog lasts ACT_JOG_DEADMAN_MS after the last setJog(): the
-// page repeats it while the button is held.
-void setJog(uint8_t ch, float cmd);
-// Live jog commands; false when neither actuator has a live, non-zero jog.
-bool readJog(uint32_t now_ms, float out[2]);
-// "Set centre here": zero the actuator encoders (control task does it).
-void requestZeroActuators();
-bool takeZeroRequest();
-
-// Internal (non-wire) command codes, core 0 -> core 1. cmd_id 0, no CMD_RESULT.
-constexpr uint8_t kInternalOtaFailed = 0xF0U;
+void writeNetStatus(const NetStatus& s);
+NetStatus readNetStatus();
 
 }  // namespace ipc

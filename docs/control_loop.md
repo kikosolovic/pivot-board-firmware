@@ -1,5 +1,7 @@
 # Control loop (`src/control/control_task.cpp`)
 
+> **Out of date in parts:** this page describes the v1 release (200 Hz `control_task`, wire v1, old pages). The current release is described in [release_v2.md](release_v2.md) and [protocol.md](protocol.md).
+
 ## Rates
 
 The control task runs at **200 Hz**. That is the rate the generated AHRS (`pivot_ahrs`, with

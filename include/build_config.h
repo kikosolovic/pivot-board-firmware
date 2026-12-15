@@ -68,40 +68,55 @@ constexpr uint32_t WEB_PUSH_HZ_STREAMING  = 5U;
 // --------------------------------------------------------------------------
 // Telemetry / buffers
 // --------------------------------------------------------------------------
-// 1 sample per live packet (56 B, 100 packets/s). The spec (7.3) says 5, but the
-// server's realtime/udp.py accepts only MSG_LIVE packets of exactly 56 B
-// (LIVE_PACKET_SIZE) and silently drops anything else (/healthz udp_dropped.size).
-// Raise it only once udp.py accepts count 1..N.
+// Wire v2 (networking simulator): 5 samples per UDP LIVE packet, 20 packets/s.
 #ifndef LIVE_SAMPLES_PER_PACKET
-#define LIVE_SAMPLES_PER_PACKET 1
+#define LIVE_SAMPLES_PER_PACKET 5
 #endif
 // Spec 8 asks for 3000 (30 s, ~108 KB). Classic ESP32, no PSRAM: with Wi-Fi up
 // and all BT memory released, ~155 KB of internal heap is free before the
 // buffer (measured). 3000 would leave ~47 KB for TCP, OTA and the debug server;
 // 2000 leaves ~83 KB. The buffer is allocated only once BLE provisioning is off
 // (see net_task.cpp), never while BLE runs.
-constexpr uint32_t RING_BUFFER_SAMPLES    = 2000U;  // 20 s at 100 Hz, ~72 KB
-constexpr uint32_t RING_BUFFER_BLOCKS     = 4U;     // heap blocks allocated once (18 KB each)
+// 3 quick power cycles forget Wi-Fi (main.cpp). 0 = off (development: USB resets count).
+#ifndef PIVOT_POWER_CYCLE_RESET
+#define PIVOT_POWER_CYCLE_RESET 0
+#endif
+
+constexpr uint32_t RING_BUFFER_SAMPLES    = 1000U;  // 10 s at 100 Hz, 28 KB (simulator: 2000; TLS needs the heap)
+constexpr uint32_t RING_BUFFER_BLOCKS     = 4U;     // heap blocks allocated once (7 KB each)
 static_assert(RING_BUFFER_SAMPLES % RING_BUFFER_BLOCKS == 0U, "ring blocks must divide evenly");
-constexpr uint32_t SAMPLE_QUEUE_DEPTH     = 32U;    // core1 -> core0, spec: >= 20
+// core1 -> core0. Covers a blocking TLS connect / handshake on the net task (~3 s).
+constexpr uint32_t SAMPLE_QUEUE_DEPTH     = 200U;
 constexpr uint32_t COMMAND_QUEUE_DEPTH    = 8U;     // core0 -> core1
 constexpr uint32_t EVENT_QUEUE_DEPTH      = 16U;    // core1 -> core0 (raw events)
-constexpr uint32_t EVENT_BUFFER_ENTRIES   = 64U;    // resend-after-reconnect buffer
-constexpr uint32_t EVENT_MAX_PAYLOAD      = 48U;
-constexpr uint32_t MAX_BATCH_SAMPLES      = 500U;   // per BATCH frame (18 KB)
+constexpr uint32_t EVENT_MAX_PAYLOAD      = 32U;
+constexpr uint32_t MAX_BATCH_SAMPLES      = 500U;   // per BATCH frame (14 KB)
 constexpr uint16_t DEFAULT_BATCH_INTERVAL_MS = 2000U;
-constexpr uint32_t CMD_DEDUP_ENTRIES      = 16U;
+constexpr uint32_t CMD_DEDUP_ENTRIES      = 64U;    // cmd_id -> result, answers a resent CMD
 
 // --------------------------------------------------------------------------
 // Network
 // --------------------------------------------------------------------------
 constexpr uint16_t DEFAULT_UDP_PORT       = 9000U;
 constexpr uint16_t DEFAULT_TCP_PORT       = 9001U;
-constexpr uint32_t GATEWAY_IDLE_TIMEOUT_MS = 15000U;  // server IDLE_TIMEOUT
-constexpr uint32_t GATEWAY_HELLO_TIMEOUT_MS = 10000U;
-constexpr uint32_t RECONNECT_BACKOFF_MIN_MS = 250U;
-constexpr uint32_t RECONNECT_BACKOFF_MAX_MS = 10000U;
-constexpr uint32_t GATEWAY_RX_BUFFER      = 600U;     // largest S->B frame: START_OTA
+// Wire v2 timing, as the networking simulator (esp32_sim.py):
+constexpr uint32_t GATEWAY_IDLE_TIMEOUT_MS = 15000U;  // no frame from the server this long -> reconnect
+constexpr uint32_t GATEWAY_HELLO_TIMEOUT_MS = 10000U; // no STATE this long after HELLO -> reconnect
+constexpr uint32_t RECONNECT_BACKOFF_MIN_MS = 500U;   // doubles per failure ...
+constexpr uint32_t RECONNECT_BACKOFF_MAX_MS = 5000U;  // ... up to this
+constexpr uint32_t GATEWAY_CONNECT_TIMEOUT_MS = 10000U;  // TCP connect + TLS handshake
+constexpr uint32_t GATEWAY_RX_BUFFER      = 600U;     // the board drops any S->B frame bigger than this
+// Secure mode (default): TCP inside TLS, checked against the public CA roots built
+// into ESP-IDF, for this name (SNI + certificate hostname), whatever address the
+// provisioned server_host resolves to. UDP LIVE is AES-256-GCM with STATE's live key.
+// Plain ("bench") mode: TCP without TLS, UDP LIVE signed with the token (HMAC), HELLO
+// flag BENCH. Switch on the web page (saved in NVS, key "net_secure").
+constexpr const char* TLS_SERVER_NAME    = "pivot.donatotvos.com";
+constexpr bool     NET_SECURE_DEFAULT    = true;
+// Certificate dates need a wall clock before TLS: SNTP at Wi-Fi up.
+constexpr const char* SNTP_SERVER_1      = "pool.ntp.org";
+constexpr const char* SNTP_SERVER_2      = "time.google.com";
+constexpr uint32_t SNTP_WAIT_MS          = 15000U;   // no time by then: try TLS anyway (it fails, retried)
 constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 20000U;
 constexpr const char* MDNS_HOSTNAME     = "pivot";   // board answers at pivot.local
 constexpr uint32_t OTA_URL_MAX            = 256U;
@@ -118,10 +133,11 @@ constexpr uint32_t BLE_START_RETRY_MS     = 5000U; // wait after a failed provis
 constexpr uint32_t I2C_FREQ_HZ            = 400000U;
 constexpr uint8_t  TCA9548A_ADDR          = 0x70U;
 constexpr uint8_t  NAU7802_ADDR           = 0x2AU;
-// Index order FL, FR, BL, BR. Measured on the bench: FL = ch2, FR = ch0, BL = ch3, BR = ch1.
-constexpr uint8_t  LOAD_CELL_MUX_CHANNEL[4] = {2U, 0U, 3U, 1U};  // FL, FR, BL, BR
+// Index order FL, FR, BL, BR. On the board: FL = ch2, FR = ch3, BL = ch0, BR = ch1
+// (FR and BL were swapped before 2026-12-14).
+constexpr uint8_t  LOAD_CELL_MUX_CHANNEL[4] = {2U, 3U, 0U, 1U};  // FL, FR, BL, BR
 // Raw-count sign per cell (same order), so that more load reads as more counts.
-constexpr int8_t   LOAD_CELL_SIGN[4] = {1, 1, -1, 1};           // FL, FR, BL, BR
+constexpr int8_t   LOAD_CELL_SIGN[4] = {1, -1, 1, 1};   // the -1 is the ch3 cell           // FL, FR, BL, BR
 constexpr int32_t  NAU7802_SATURATION_COUNTS = 8300000;          // ~99% of 2^23
 constexpr uint32_t LOAD_CELL_TIMEOUT_MS   = 100U;  // no fresh conversion for this long -> fault
 constexpr float    DEFAULT_LC_SCALE_COUNTS_PER_KG = 20000.0F;   // placeholder until calibrated
@@ -289,7 +305,11 @@ constexpr float    PASSIVE_TILT_DEG_PER_MM = 0.02F;
 // (gain set on the page), capped at the homed max tilt, level below FOLLOW_MIN_TOTAL_KG,
 // held by the release ADRC (ADRC_*) on the release AHRS angle. Needs homed; stays
 // inside the homing limits.
-constexpr float    FOLLOW_MIN_TOTAL_KG    = 4.0F;    // below this: level
+constexpr float    FOLLOW_MIN_TOTAL_KG    = 4.0F;    // someone is on from this total
+// ...and off again only below FOLLOW_OFF_TOTAL_KG for FOLLOW_OFF_MS without a break, so
+// a short dip under 4 kg does not drop the target to level.
+constexpr float    FOLLOW_OFF_TOTAL_KG    = 2.0F;
+constexpr uint32_t FOLLOW_OFF_MS          = 300U;
 constexpr float    FOLLOW_GAIN_MAX_DEG_PER_MM = 0.2F; // largest gain the page may set
 // Physical channel sign: actuator 1 "+" = right side down, actuator 2 "+" = FRONT down
 // (measured: the first guess, back down, was reversed).
@@ -297,6 +317,27 @@ constexpr float    FOLLOW_GAIN_MAX_DEG_PER_MM = 0.2F; // largest gain the page m
 // (If the pressed side still rises, the homed max tilt is below the platform's own
 // sag under the load; see docs/bench_build.md.)
 constexpr int8_t   FOLLOW_CH_SIGN[2]      = {1, -1};  // [0] right down, [1] back down
+
+// Session (wire v2, src/bench/bench_io.cpp "session"): what the server's STATE / CMD drive.
+// Session speed cap (fraction of the 24 V supply) per difficulty 0..5: level 1 = 60 %,
+// level 5 = 100 %. Used for PASSIVE and ACTIVE; 0 (no level sent) = 60 %.
+constexpr float    SESSION_UMAX_BY_LEVEL[6] = {0.6F, 0.6F, 0.7F, 0.8F, 0.9F, 1.0F};
+// ACTIVE = PASSIVE with the disturbance added to the load cells: each cell reads
+// measured kg + offset * body weight (offsets up to wire::kDifficultyMaxBw per level,
+// 8..40 %). The board follows that disturbed CoP, so the person fights the offsets
+// with their own weight: leaning the other way by as much levels the board, leaning
+// further tilts it toward them as in PASSIVE.
+// ADRC hold zone (Follow and session): within ENTER deg of the setpoint on both axes the
+// actuators get 0 V and the observer restarts, until the error passes EXIT deg. Stops
+// the stick-slip hunt (the actuators do not move below ~12 V).
+constexpr float    ADRC_HOLD_ENTER_DEG    = 0.3F;
+constexpr float    ADRC_HOLD_EXIT_DEG     = 0.6F;    // |u| cap while PASSIVE / ACTIVE drive the platform
+constexpr float    SESSION_HOME_SPEED     = 0.6F;    // homing speed for a server CALIBRATE
+constexpr uint32_t SELF_TEST_TIMEOUT_MS   = 8000U;   // IMU + all load cells up by then, else FAULT
+// Bench lesson: the BNO08x has short hiccups (and the AHRS takes 1 s to settle after
+// a long one); only a real outage is a fault.
+constexpr uint32_t SAFETY_IMU_TIMEOUT_MS  = 1500U;   // no good AHRS angle this long -> FAULT
+constexpr uint32_t SAFETY_LC_TIMEOUT_MS   = 500U;    // not all four cells fresh this long -> FAULT
 
 // DEFERRED safety thresholds: placeholders so the skeleton can check them.
 constexpr float    SAFETY_TILT_FAULT_DEG  = 6.0F;     // TODO(safety)
@@ -331,7 +372,7 @@ constexpr uint32_t CAL_RETURN_TIMEOUT_MS  = 5000U;   // ... or give up waiting a
 constexpr int      CORE_NET               = 0;
 constexpr int      CORE_CONTROL           = 1;
 constexpr uint32_t CONTROL_TASK_STACK     = 8192U;
-constexpr uint32_t NET_TASK_STACK         = 8192U;
+constexpr uint32_t NET_TASK_STACK         = 10240U;  // TLS handshake (mbedTLS) runs on this task; BLE needs the heap
 constexpr uint32_t OTA_TASK_STACK         = 8192U;
 constexpr uint32_t CONTROL_TASK_PRIO      = 20U;   // highest app priority
 constexpr uint32_t NET_TASK_PRIO          = 10U;

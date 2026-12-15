@@ -1,10 +1,13 @@
-// Enums and messages shared by both state machines and both cores.
+// Enums and messages shared by the control core (core 1) and the network task (core 0).
 #pragma once
 
 #include <stdint.h>
 
-#include "control/disruption_profile.h"
+#include "build_config.h"
 
+// Operation state (wire v2 op_state, same numbering as the simulator's OP_*).
+// The board uses BOOT, SELF_TEST, IDLE, CALIBRATING, PASSIVE, ACTIVE and FAULT;
+// the others are reserved in the protocol.
 enum class OpState : uint8_t {
     kBoot = 0,
     kSelfTest,
@@ -28,17 +31,6 @@ enum class ConnState : uint8_t {
     kOffline,
 };
 
-// Internal (non-command) inputs to the operation SM.
-enum class OpEvent : uint8_t {
-    kBootDone,
-    kSelfTestPass,
-    kSelfTestFail,
-    kCalibrationPass,
-    kCalibrationFail,
-    kFault,
-    kOtaFailed,
-};
-
 // FAULT event codes (u16 on the wire).
 enum class FaultCode : uint16_t {
     kNone = 0,
@@ -54,13 +46,18 @@ enum class FaultCode : uint16_t {
     kActuatorFault = 10,
 };
 
-// Validated command, core 0 -> core 1 (fixed size, goes through a FreeRTOS queue).
+// Server command, core 0 -> core 1 (fixed size, goes through a FreeRTOS queue).
 struct Command {
     uint32_t cmd_id;
     uint8_t cmd;            // wire::CmdCode
-    uint8_t mode;           // SET_MODE arg
-    DisruptionProfile profile;  // SET_DISRUPTION arg
+};
+
+// One EVENT payload: t_us u64 | seq_at u32 | event u8 | args.
+struct EventRecord {
+    uint8_t len;
+    uint8_t data[EVENT_MAX_PAYLOAD];
 };
 
 const char* opStateName(OpState s);
 const char* connStateName(ConnState s);
+const char* faultName(FaultCode f);

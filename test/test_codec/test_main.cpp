@@ -1,5 +1,5 @@
-// Codec tests. Reference bytes were produced with Python's struct/hmac using the
-// exact formats of telemetry-example-expertinteams/protocol/telemetry.py.
+// Codec tests, wire v2. Reference bytes were produced with the networking
+// simulator's own wire_v2.py (pivot-board-sim) for the same inputs.
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -11,6 +11,7 @@
 
 namespace {
 const char* kKey = "demo-token-1";
+constexpr size_t kS = sizeof(wire::Sample);   // 28
 
 void fromHex(const char* hex, uint8_t* out, size_t n) {
     for (size_t i = 0; i < n; ++i) {
@@ -22,14 +23,21 @@ void fromHex(const char* hex, uint8_t* out, size_t n) {
 
 const uint8_t* key() { return reinterpret_cast<const uint8_t*>(kKey); }
 
+// Sample(1700000000123456, 42, cop 12.34/-56.78 mm, roll 1.23, pitch -4.56 deg,
+//        dist 7.5/-3.2 mm, op 6, difficulty 3, flags 21)
 wire::Sample refSample() {
     wire::Sample s{};
     s.t_us = 1700000000123456ULL;
     s.seq = 42;
-    s.lc[0] = 10.5F; s.lc[1] = 20.25F; s.lc[2] = -1.0F; s.lc[3] = 0.0F;
+    s.cop_x = mmToWire(12.34F);
+    s.cop_y = mmToWire(-56.78F);
     s.roll = angleToWire(1.23F);
     s.pitch = angleToWire(-4.56F);
-    s.actuator = 1; s.mode = 1; s.flags = 5;
+    s.dist_x = mmToWire(7.5F);
+    s.dist_y = mmToWire(-3.2F);
+    s.op_state = 6;
+    s.difficulty = 3;
+    s.flags = wire::kFlagSensorFault | 4U | wire::kFlagDisturbance;
     return s;
 }
 }  // namespace
@@ -37,34 +45,52 @@ wire::Sample refSample() {
 void setUp() {}
 void tearDown() {}
 
+void test_sample_matches_python() {
+    TEST_ASSERT_EQUAL_UINT32(28, kS);
+    uint8_t expect[28];
+    fromHex("40222018240a06002a0000007b00c8fd7b0038fe4b00e0ff06031500", expect, 28);
+    uint8_t packed[28];
+    codec::packSample(refSample(), packed);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(expect, packed, 28);
+}
+
 void test_live_message_matches_python() {
-    uint8_t expect[56];
-    fromHex("0101010001000000efbeadde40222018240a06002a000000000028410000a241000080bf000000007b0038fe010105008e41168020b207f3", expect, 56);
-    uint8_t packed[36];
+    uint8_t expect[48];
+    fromHex("0201010001000000efbeadde40222018240a06002a0000007b00c8fd7b0038fe4b00e0ff060315002be1c9f79fa8a6f3", expect, 48);
+    uint8_t packed[28];
     codec::packSample(refSample(), packed);
     uint8_t out[64];
     const size_t n = codec::encodeMessage(key(), strlen(kKey), wire::kMsgLive, 1, 0xDEADBEEF, packed, 1, out, sizeof(out));
-    TEST_ASSERT_EQUAL_UINT32(56, n);
-    TEST_ASSERT_EQUAL_HEX8_ARRAY(expect, out, 56);
+    TEST_ASSERT_EQUAL_UINT32(48, n);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(expect, out, 48);
 }
 
 void test_hello_matches_python() {
     uint8_t expect[48];
-    fromHex("2c0000000201000000efbeadde01000011dad69047812b692912a7af0e6f3b31d689b0798a3beb76767ce8af1ae7eeba", expect, 48);
+    fromHex("2c0000000201000000efbeadde000202e300c3956e8a8a6aa3c91672a1319c86e6193f54039ba538b2132884f9531070", expect, 48);
     uint8_t nonce[16];
     for (int i = 0; i < 16; ++i) { nonce[i] = static_cast<uint8_t>(i); }
-    wire::HelloFields f{1, 0xDEADBEEF, 1, 0};
+    wire::HelloFields f{1, 0xDEADBEEF, 0x0200, wire::kHelloFlagBench};
     uint8_t out[codec::kHelloFrameLen];
     TEST_ASSERT_EQUAL_UINT32(48, codec::buildHello(out, nonce, f, key(), strlen(kKey)));
     TEST_ASSERT_EQUAL_HEX8_ARRAY(expect, out, 48);
 }
 
+void test_status_matches_python() {
+    uint8_t expect[28];
+    fromHex("180000000b070000000600007b000000c9010a002900000096000002", expect, 28);
+    wire::StatusPayload st{7, 6, 0, 123, -55, 1, 10, 41, 150, 0x0200};
+    uint8_t out[codec::kStatusFrameLen];
+    TEST_ASSERT_EQUAL_UINT32(28, codec::buildStatus(out, st));
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(expect, out, 28);
+}
+
 void test_packed_struct_equals_serialised() {
     // On little-endian targets the packed struct IS the wire format.
     const wire::Sample s = refSample();
-    uint8_t packed[36];
+    uint8_t packed[28];
     codec::packSample(s, packed);
-    TEST_ASSERT_EQUAL_HEX8_ARRAY(reinterpret_cast<const uint8_t*>(&s), packed, 36);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(reinterpret_cast<const uint8_t*>(&s), packed, 28);
     wire::Sample back{};
     codec::unpackSample(packed, &back);
     TEST_ASSERT_EQUAL_MEMORY(&s, &back, sizeof(s));
@@ -80,15 +106,15 @@ void test_angle_rounding_half_even_and_clamp() {
 }
 
 void test_multi_sample_batch_verifies_and_tamper_fails() {
-    uint8_t samples[5 * 36];
+    uint8_t samples[5 * kS];
     for (uint32_t i = 0; i < 5; ++i) {
         wire::Sample s = refSample();
         s.seq = i;
-        codec::packSample(s, &samples[i * 36]);
+        codec::packSample(s, &samples[i * kS]);
     }
     uint8_t out[wire::messageSize(5)];
     const size_t n = codec::encodeMessage(key(), strlen(kKey), wire::kMsgBatch, 7, 99, samples, 5, out, sizeof(out));
-    TEST_ASSERT_EQUAL_UINT32(200, n);
+    TEST_ASSERT_EQUAL_UINT32(12 + 5 * 28 + 8, n);
     wire::Header h{};
     TEST_ASSERT_TRUE(codec::verifyMessage(key(), strlen(kKey), out, n, &h));
     TEST_ASSERT_EQUAL_UINT16(5, h.count);
@@ -98,11 +124,11 @@ void test_multi_sample_batch_verifies_and_tamper_fails() {
 }
 
 void test_streaming_encoder_equals_one_shot() {
-    uint8_t samples[3 * 36];
+    uint8_t samples[3 * kS];
     for (uint32_t i = 0; i < 3; ++i) {
         wire::Sample s = refSample();
         s.seq = 100 + i;
-        codec::packSample(s, &samples[i * 36]);
+        codec::packSample(s, &samples[i * kS]);
     }
     uint8_t one[wire::messageSize(3)];
     codec::encodeMessage(key(), strlen(kKey), wire::kMsgBatch, 1, 2, samples, 3, one, sizeof(one));
@@ -110,11 +136,11 @@ void test_streaming_encoder_equals_one_shot() {
     uint8_t tag[8];
     codec::MessageEncoder enc;
     enc.begin(key(), strlen(kKey), wire::kMsgBatch, 1, 2, 3, hdr);
-    enc.addSamples(samples, 36);        // split as if across ring spans
-    enc.addSamples(&samples[36], 72);
+    enc.addSamples(samples, kS);        // split as if across ring spans
+    enc.addSamples(&samples[kS], 2 * kS);
     enc.finish(tag);
     TEST_ASSERT_EQUAL_HEX8_ARRAY(one, hdr, 12);
-    TEST_ASSERT_EQUAL_HEX8_ARRAY(&one[12 + 108], tag, 8);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(&one[12 + 3 * kS], tag, 8);
 }
 
 void test_frame_parser_split_and_back_to_back() {
@@ -152,8 +178,10 @@ void test_frame_parser_rejects_oversize_and_zero() {
 
 int main() {
     UNITY_BEGIN();
+    RUN_TEST(test_sample_matches_python);
     RUN_TEST(test_live_message_matches_python);
     RUN_TEST(test_hello_matches_python);
+    RUN_TEST(test_status_matches_python);
     RUN_TEST(test_packed_struct_equals_serialised);
     RUN_TEST(test_angle_rounding_half_even_and_clamp);
     RUN_TEST(test_multi_sample_batch_verifies_and_tamper_fails);

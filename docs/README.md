@@ -11,7 +11,8 @@ The diagrams are [Mermaid](https://mermaid.js.org/). They render on GitHub, and 
 | [architecture.md](architecture.md) | System context, cores and tasks, data flow between cores, module layers, source map |
 | [control_loop.md](control_loop.md) | The 200 / 100 Hz control task: tick timeline, balance pipeline, safety, actuator output, disruption generator |
 | [state_machines.md](state_machines.md) | Operation SM, connectivity SM, BLE policy, calibration sequencer |
-| [protocol.md](protocol.md) | Wire format v1, TCP gateway framing, handshake, BATCH/ACK, PING/PONG, CMD/EVENT, clock |
+| [release_v2.md](release_v2.md) | **Current release**: the bench control core + game server link (wire v2) + the page |
+| [protocol.md](protocol.md) | Wire format v2 (networking simulator): TLS / plain, UDP LIVE (AES-GCM / HMAC), STATE, BATCH/ACK, PING/PONG, CMD/EVENT, STATUS |
 | [telemetry_buffering.md](telemetry_buffering.md) | Sample path, ring buffer, outage and resend, event delivery |
 | [provisioning_config_ota.md](provisioning_config_ota.md) | BLE provisioning, the `pivot-config` endpoint, NVS schema, reset methods, OTA |
 | [hardware.md](hardware.md) | Wiring topology, pins, NAU7802 driver, IMU and actuator interfaces |

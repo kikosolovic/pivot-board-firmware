@@ -5,8 +5,6 @@
 #include <string.h>
 
 #include "build_config.h"
-#include "calibration/calibration.h"
-#include "control/disruption_profile.h"
 
 constexpr uint16_t CONFIG_SCHEMA_VERSION = 1U;
 constexpr const char* NVS_NAMESPACE = "pivot";
@@ -28,13 +26,11 @@ struct PivotConfig {
     float lc_scale[4];      // counts per kg
     float imu_off_roll;     // deg
     float imu_off_pitch;    // deg
-    SweepCal sweep_cal;
-
-    DisruptionProfile disrupt_profile;
 
     uint16_t ble_boot_window_min;
     uint16_t wifi_fail_min;
     bool web_debug;
+    bool net_secure;        // TLS + AES-GCM LIVE (else plain TCP + HMAC LIVE, HELLO flag BENCH)
 
     bool hasServerCredentials() const {
         return (device_id != 0U) && (device_token[0] != '\0') && (server_host[0] != '\0');
@@ -49,11 +45,10 @@ inline void configDefaultsNonCredential(PivotConfig* c) {
     }
     c->imu_off_roll = 0.0F;
     c->imu_off_pitch = 0.0F;
-    memset(&c->sweep_cal, 0, sizeof(c->sweep_cal));
-    c->disrupt_profile = disruption_presets::kGentle;
     c->ble_boot_window_min = 5U;
     c->wifi_fail_min = 3U;
     c->web_debug = (PIVOT_WEB_DEBUG_FORCED != 0);
+    c->net_secure = NET_SECURE_DEFAULT;
 }
 
 inline void configDefaults(PivotConfig* c) {

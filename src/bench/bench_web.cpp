@@ -1,7 +1,8 @@
-// Bench web server: one page (web_src/bench.html -> LittleFS /bench.html.gz) and
+// Web server (bench and release builds): one page (web_src/bench.html -> LittleFS
+// /bench.html.gz) and
 //   GET  /api/b?s=<seq>          status + graph samples newer than seq
 //   POST /api/jog   t=0..4 v=-1..1 [g=deg/mm]   hold-to-move (repeat < ACT_JOG_DEADMAN_MS); t=4 follow load
-//   POST /api/cmd   c=<name> [cell=0..3] [kg=..]
+//   POST /api/cmd   c=<name> [cell=0..3] [kg=..]   (release: c=secure on=0|1)
 #include <ESPAsyncWebServer.h>
 #include <LittleFS.h>
 #include <stdlib.h>
@@ -9,13 +10,14 @@
 
 #include "bench/bench.h"
 #include "build_config.h"
+#include "storage/config_store.h"
 #include "util/log.h"
 
 namespace bench_web {
 namespace {
 
 constexpr const char* TAG = "bench_web";
-constexpr size_t kJsonCap = 12288U;
+constexpr size_t kJsonCap = 8192U;   // ~2 KB status + up to 40 samples (~120 B each)
 AsyncWebServer* g_server = nullptr;
 char* g_json = nullptr;   // async_tcp task only
 
@@ -33,9 +35,10 @@ constexpr NamedCmd kCmds[] = {
 };
 
 const char kNoPage[] =
-    "<!doctype html><meta charset=utf-8><title>PIVOT bench</title>"
-    "<h2>PIVOT bench firmware is running</h2><p>The page is not on the board yet: run "
-    "<code>python tools/gzip_web.py</code> then <code>pio run -e bench -t uploadfs</code>.</p>"
+    "<!doctype html><meta charset=utf-8><title>PIVOT</title>"
+    "<h2>PIVOT firmware is running</h2><p>The page is not on the board yet: run "
+    "<code>python tools/gzip_web.py</code> then <code>pio run -e release -t uploadfs</code> "
+    "(or <code>-e bench</code>).</p>"
     "<p>Raw data: <a href=/api/b>/api/b</a></p>";
 
 void onData(AsyncWebServerRequest* r) {
@@ -46,7 +49,9 @@ void onData(AsyncWebServerRequest* r) {
         r->send(500, "text/plain", "status too large");
         return;
     }
-    AsyncWebServerResponse* res = r->beginResponse(200, "application/json", String(g_json));
+    // Sent straight from g_json (no 12 KB String copy: TLS needs that heap). The page
+    // polls one request at a time, so g_json is not rewritten while it is being sent.
+    AsyncWebServerResponse* res = r->beginResponse(200, "application/json", reinterpret_cast<const uint8_t*>(g_json), n);
     res->addHeader("Cache-Control", "no-store");
     r->send(res);
 }
@@ -79,6 +84,32 @@ void onCmd(AsyncWebServerRequest* r) {
         return;
     }
     const String name = r->getParam("c", true)->value();
+    if (name == "session") {   // m = server | off | passive | active, l = active-mode level 1..5
+        const String m = r->hasParam("m", true) ? r->getParam("m", true)->value() : String("server");
+        const long l = r->hasParam("l", true) ? r->getParam("l", true)->value().toInt() : 0;
+        bench_io::SessCtl ctl = bench_io::kSessServer;
+        if (m == "off") {
+            ctl = bench_io::kSessOff;
+        } else if (m == "passive") {
+            ctl = bench_io::kSessPassive;
+        } else if (m == "active") {
+            ctl = bench_io::kSessActive;
+        } else if (m != "server") {
+            r->send(400, "text/plain", "m: server | off | passive | active");
+            return;
+        }
+        bench_io::setSession(ctl, static_cast<uint8_t>((l >= 1) && (l <= 5) ? l : 0));
+        r->send(200, "text/plain", "ok");
+        return;
+    }
+#if !PIVOT_BENCH
+    if (name == "secure") {   // game server link: 1 = TLS + AES-GCM LIVE, 0 = plain TCP + HMAC LIVE
+        const bool on = r->hasParam("on", true) && (r->getParam("on", true)->value().toInt() != 0);
+        config_store::saveNetSecure(on);
+        r->send(200, "text/plain", "ok");
+        return;
+    }
+#endif
     const int cell = r->hasParam("cell", true) ? static_cast<int>(r->getParam("cell", true)->value().toInt()) : 0;
     const float kg = r->hasParam("kg", true) ? r->getParam("kg", true)->value().toFloat() : 0.0F;
     for (const NamedCmd& c : kCmds) {

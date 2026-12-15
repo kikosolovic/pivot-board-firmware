@@ -25,7 +25,7 @@ inline uint64_t getU64(const uint8_t* p) {
     return v;
 }
 
-// Serialises one sample into its 36 wire bytes (endianness-independent).
+// Serialises one sample into its 28 wire bytes (endianness-independent).
 void packSample(const wire::Sample& s, uint8_t out[sizeof(wire::Sample)]);
 void unpackSample(const uint8_t in[sizeof(wire::Sample)], wire::Sample* s);
 
@@ -57,6 +57,7 @@ bool verifyMessage(const uint8_t* key, size_t key_len, const uint8_t* buf, size_
 // ---------------------------------------------------------------- frames
 constexpr size_t kHelloFrameLen = wire::kFrameHeaderLen + sizeof(wire::HelloFields) + wire::kHmacLen;  // 48
 constexpr size_t kPongFrameLen  = wire::kFrameHeaderLen + sizeof(wire::PongPayload);                    // 29
+constexpr size_t kStatusFrameLen = wire::kFrameHeaderLen + sizeof(wire::StatusPayload);                 // 5 + 23 = 28
 
 // u32 length (= 1 + payload_len) | u8 type
 void frameHeader(uint8_t out[wire::kFrameHeaderLen], uint8_t frame_type, size_t payload_len);
@@ -65,5 +66,7 @@ size_t buildHello(uint8_t out[kHelloFrameLen], const uint8_t nonce[wire::kNonceL
                   const wire::HelloFields& f, const uint8_t* key, size_t key_len);
 
 size_t buildPong(uint8_t out[kPongFrameLen], uint64_t t1, uint64_t t2, uint64_t t3);
+
+size_t buildStatus(uint8_t out[kStatusFrameLen], const wire::StatusPayload& st);
 
 }  // namespace codec

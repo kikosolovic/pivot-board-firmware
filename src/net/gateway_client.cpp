@@ -1,11 +1,13 @@
 #include "net/gateway_client.h"
 
 #include <Arduino.h>
+#include <esp_heap_caps.h>
 #include <string.h>
 
 #include "app/event_builder.h"
 #include "app/ipc.h"
 #include "net/clock_sync.h"
+#include "net/udp_live.h"
 #include "net/wifi_mgr.h"
 #include "storage/config_store.h"
 #include "telemetry/packet_codec.h"
@@ -14,20 +16,24 @@
 
 namespace {
 constexpr const char* TAG = "gw";
-constexpr uint32_t kConnectTimeoutMs = 3000U;
 }  // namespace
 
-GatewayClient::GatewayClient(ITransport& t, SampleRing& ring, EventBuffer& events, CommandHandler& cmds)
-    : t_(t), ring_(ring), events_(events), cmds_(cmds), parser_(rx_buf_, sizeof(rx_buf_)) {}
+GatewayClient::GatewayClient(ITransport& t, SampleRing& ring, CommandHandler& cmds)
+    : t_(t), ring_(ring), cmds_(cmds), parser_(rx_buf_, sizeof(rx_buf_)) {}
+
+void GatewayClient::setError(const char* why) {
+    strncpy(last_err_, why, sizeof(last_err_) - 1U);
+    last_err_[sizeof(last_err_) - 1U] = '\0';
+}
 
 void GatewayClient::disconnect(const char* why) {
     if (state_ != State::kDisconnected) {
         LOGW(TAG, "disconnect: %s (retry in %u ms)", why, static_cast<unsigned>(backoff_ms_));
+        setError(why);
     }
     t_.close();
     state_ = State::kDisconnected;
     parser_.reset();
-    events_.onDisconnect();
     retry_at_ms_ = millis() + backoff_ms_;
     backoff_ms_ = (backoff_ms_ * 2U > RECONNECT_BACKOFF_MAX_MS) ? RECONNECT_BACKOFF_MAX_MS : (backoff_ms_ * 2U);
 }
@@ -43,22 +49,28 @@ bool GatewayClient::sendFrame(uint8_t type, const uint8_t* payload, size_t len) 
 bool GatewayClient::connect(uint32_t now_ms) {
     const PivotConfig cfg = config_store::get();
     if (!cfg.hasServerCredentials()) { return false; }
-    LOGI(TAG, "connecting to %s:%u", cfg.server_host, cfg.tcp_port);
-    if (!t_.connect(cfg.server_host, cfg.tcp_port, kConnectTimeoutMs)) {
-        disconnect("connect failed");
+    const bool secure = cfg.net_secure;
+    LOGI(TAG, "connecting to %s:%u (%s)", cfg.server_host, cfg.tcp_port, secure ? "TLS" : "plain TCP");
+    if (!t_.connect(cfg.server_host, cfg.tcp_port, GATEWAY_CONNECT_TIMEOUT_MS, secure ? TLS_SERVER_NAME : nullptr)) {
+        setError(t_.lastError());
+        LOGW(TAG, "connect failed: %s (retry in %u ms)", t_.lastError(), static_cast<unsigned>(backoff_ms_));
+        state_ = State::kDisconnected;
+        retry_at_ms_ = millis() + backoff_ms_;
+        backoff_ms_ = (backoff_ms_ * 2U > RECONNECT_BACKOFF_MAX_MS) ? RECONNECT_BACKOFF_MAX_MS : (backoff_ms_ * 2U);
         return false;
     }
     ++reconnects_;
     parser_.reset();
     state_ = State::kAwaitNonce;
-    state_since_ms_ = now_ms;
-    last_rx_ms_ = now_ms;
+    state_since_ms_ = millis();
+    last_rx_ms_ = millis();
+    (void)now_ms;
     return true;
 }
 
-void GatewayClient::tick(uint32_t now_ms, bool wifi_up) {
-    if (!wifi_up) {
-        if (state_ != State::kDisconnected) { disconnect("wifi down"); }
+void GatewayClient::tick(uint32_t now_ms, bool can_connect) {
+    if (!can_connect) {
+        if (state_ != State::kDisconnected) { disconnect("Wi-Fi down"); }
         return;
     }
     if (state_ == State::kDisconnected) {
@@ -66,7 +78,7 @@ void GatewayClient::tick(uint32_t now_ms, bool wifi_up) {
         return;
     }
     if (!t_.connected()) {
-        disconnect("closed by peer");
+        disconnect("closed by the server");
         return;
     }
 
@@ -74,19 +86,16 @@ void GatewayClient::tick(uint32_t now_ms, bool wifi_up) {
     if (state_ == State::kDisconnected) { return; }
 
     if ((state_ != State::kRegistered) && ((now_ms - state_since_ms_) > GATEWAY_HELLO_TIMEOUT_MS)) {
-        disconnect("handshake timeout");
+        disconnect((state_ == State::kAwaitNonce) ? "no NONCE within 10 s" : "no STATE within 10 s");
         return;
     }
     if ((now_ms - last_rx_ms_) > GATEWAY_IDLE_TIMEOUT_MS) {
-        disconnect("idle timeout");
+        disconnect("server silent 15 s");
         return;
     }
-    if (state_ == State::kRegistered) {
-        flushEvents();
-        if (stream_on_ && ((now_ms - last_batch_ms_) >= batch_interval_ms_)) {
-            last_batch_ms_ = now_ms;
-            sendBatches(now_ms);
-        }
+    if ((state_ == State::kRegistered) && ((now_ms - last_batch_ms_) >= batch_interval_ms_)) {
+        last_batch_ms_ = now_ms;
+        sendBatches();
     }
 }
 
@@ -106,7 +115,7 @@ void GatewayClient::readFrames(uint32_t now_ms) {
                 parser_.reset();
                 if (state_ == State::kDisconnected) { return; }
             } else if (r == FrameParser::Result::kError) {
-                disconnect("bad frame");
+                disconnect("bad frame (or bigger than 600 B)");
                 return;
             } else {
                 // need more
@@ -122,41 +131,28 @@ void GatewayClient::handleFrame(uint32_t now_ms, uint64_t mono_rx_us) {
 
     switch (type) {
         case wire::kFrameNonce: {
-            if ((state_ != State::kAwaitNonce) || (len != wire::kNonceLen)) { disconnect("unexpected NONCE"); return; }
+            if ((state_ != State::kAwaitNonce) || (len != wire::kNonceLen)) { disconnect("expected NONCE"); return; }
             const PivotConfig cfg = config_store::get();
             wire::HelloFields f{};
             f.device_id = cfg.device_id;
             f.boot_id = boot_id_;
             f.fw = FW_VERSION;
-            f.flags = wifi_mgr::powerSaveOn() ? wire::kHelloFlagWifiPowerSave : 0U;
+            f.flags = static_cast<uint8_t>((wifi_mgr::powerSaveOn() ? wire::kHelloFlagWifiPowerSave : 0U) |
+                                           (t_.secure() ? 0U : wire::kHelloFlagBench));
             uint8_t frame[codec::kHelloFrameLen];
             (void)codec::buildHello(frame, p, f, reinterpret_cast<const uint8_t*>(cfg.device_token),
                                     strlen(cfg.device_token));
             if (!t_.writeAll(frame, sizeof(frame))) { disconnect("HELLO write"); return; }
             state_ = State::kAwaitState;
             state_since_ms_ = now_ms;
+            LOGI(TAG, "HELLO sent (boot %08lx, %s); %u samples to resend", static_cast<unsigned long>(boot_id_),
+                 t_.secure() ? "TLS" : "plain", static_cast<unsigned>(ring_.size()));
             break;
         }
-        case wire::kFrameState: {
-            if (len != sizeof(wire::StatePayload)) { disconnect("bad STATE"); return; }
-            stream_on_ = (p[0] != 0U);
-            batch_interval_ms_ = codec::getU16(&p[1]);
-            if (batch_interval_ms_ == 0U) { batch_interval_ms_ = DEFAULT_BATCH_INTERVAL_MS; }
-            const uint16_t rate = codec::getU16(&p[3]);
-            if ((rate != 0U) && (rate != SAMPLE_RATE_HZ)) {
-                LOGW(TAG, "server sample_rate_hz=%u, board runs fixed %u Hz", rate, static_cast<unsigned>(SAMPLE_RATE_HZ));
-            }
-            ipc::g_streaming.store(stream_on_);
-            if (state_ != State::kRegistered) {
-                state_ = State::kRegistered;
-                ever_registered_ = true;
-                backoff_ms_ = RECONNECT_BACKOFF_MIN_MS;
-                last_sent_ = last_acked_;          // resend everything not yet ACKed
-                last_batch_ms_ = now_ms - batch_interval_ms_;  // first batch right away
-                LOGI(TAG, "registered (stream_on=%u batch=%u ms)", stream_on_, batch_interval_ms_);
-            }
+        case wire::kFrameState:
+            if (state_ == State::kAwaitNonce) { disconnect("STATE before HELLO"); return; }
+            onState(p, len, now_ms);
             break;
-        }
         case wire::kFrameAck: {
             if (len != sizeof(wire::AckPayload)) { return; }
             const uint32_t boot = codec::getU32(p);
@@ -164,7 +160,6 @@ void GatewayClient::handleFrame(uint32_t now_ms, uint64_t mono_rx_us) {
             if ((boot == boot_id_) && (static_cast<int64_t>(seq) > last_acked_)) {
                 last_acked_ = seq;
                 ring_.ack(seq);
-                events_.onAck(seq);
             }
             break;
         }
@@ -177,33 +172,112 @@ void GatewayClient::handleFrame(uint32_t now_ms, uint64_t mono_rx_us) {
             const uint64_t t3 = clock_sync::nowUs();  // as late as possible
             (void)codec::buildPong(frame, t1, t2, t3);
             if (!t_.writeAll(frame, sizeof(frame))) { disconnect("PONG write"); return; }
+            ++pings_;
             break;
         }
-        case wire::kFrameCmd: {
-            if (state_ != State::kRegistered) { return; }
-            Command c{};
-            bool ok = false;
-            uint8_t reason = 0U;
-            const CmdParse r = cmds_.onFrame(p, len, &c, &ok, &reason);
-            if (r == CmdParse::kNew) {
-                if (!ipc::postCommand(c)) {
-                    cmds_.recordResult(c.cmd_id, false, wire::kReasonBusy);
-                    (void)events_.push(evt::cmdResult(clock_sync::nowUs(), ipc::g_last_seq.load(), c.cmd_id, false, wire::kReasonBusy));
-                }
-            } else if ((r == CmdParse::kDuplicateDone) || (r == CmdParse::kBadArgs)) {
-                (void)events_.push(evt::cmdResult(clock_sync::nowUs(), ipc::g_last_seq.load(), codec::getU32(p), ok, reason));
-            } else {
-                // duplicate pending or malformed: ignore
-            }
+        case wire::kFrameCmd:
+            onCmd(p, len);
             break;
-        }
+        case wire::kFrameStatusReq:
+            onStatusReq(p, len);
+            break;
         default:
             LOGD(TAG, "ignoring frame type %u", type);
             break;
     }
 }
 
-void GatewayClient::sendBatches(uint32_t) {
+void GatewayClient::onState(const uint8_t* p, size_t len, uint32_t now_ms) {
+    if (len != sizeof(wire::StatePayload)) { disconnect("STATE must be 39 bytes"); return; }
+    const bool on = p[0] != 0U;
+    uint16_t interval = codec::getU16(&p[1]);
+    const uint16_t rate = codec::getU16(&p[3]);
+    const uint8_t mode = (p[5] == wire::kModeActive) ? wire::kModeActive : wire::kModePassive;
+    const uint8_t diff = ((p[6] >= 1U) && (p[6] <= 5U)) ? p[6] : 0U;
+    const uint8_t* key = &p[7];
+    bool key_zero = true;
+    for (size_t i = 0U; i < wire::kLiveKeyLen; ++i) { key_zero = key_zero && (key[i] == 0U); }
+    if (t_.secure()) {
+        if (key_zero) { disconnect("secure mode needs a live key in STATE"); return; }
+        udp_live::setKey(key);
+        key_set_ = true;
+    }
+    if (interval == 0U) { interval = DEFAULT_BATCH_INTERVAL_MS; }
+    if ((rate != 0U) && (rate != SAMPLE_RATE_HZ)) {
+        LOGW(TAG, "STATE asks %u Hz; board runs a fixed %u Hz", rate, static_cast<unsigned>(SAMPLE_RATE_HZ));
+    }
+    const bool changed = (on != stream_on_) || (mode != mode_) || (diff != difficulty_);
+    stream_on_ = on;
+    mode_ = mode;
+    difficulty_ = diff;
+    batch_interval_ms_ = interval;
+    ipc::g_mode.store(mode);
+    ipc::g_difficulty.store(diff);
+    ipc::g_stream_on.store(on);
+    if ((state_ != State::kRegistered) || changed) {
+        LOGI(TAG, "STATE stream_%s, %s, difficulty %u, batch %u ms%s", on ? "on" : "off",
+             (mode == wire::kModeActive) ? "active" : "passive", diff, interval, t_.secure() ? ", live key set" : "");
+    }
+    if (state_ != State::kRegistered) {
+        state_ = State::kRegistered;
+        backoff_ms_ = RECONNECT_BACKOFF_MIN_MS;
+        last_err_[0] = '\0';
+        last_sent_ = last_acked_;                       // resend everything not ACKed
+        last_batch_ms_ = now_ms - batch_interval_ms_;   // first batch right away
+        udp_live::resolve();
+    }
+}
+
+void GatewayClient::onCmd(const uint8_t* p, size_t len) {
+    if (state_ != State::kRegistered) { return; }
+    Command c{};
+    bool ok = false;
+    uint8_t reason = 0U;
+    const CmdParse r = cmds_.onFrame(p, len, &c, &ok, &reason);
+    ++cmds_count_;
+    if (r == CmdParse::kMalformed) {
+        disconnect("short CMD");
+        return;
+    }
+    if (r == CmdParse::kNew) {
+        if (!ipc::postCommand(c)) {
+            cmds_.recordResult(c.cmd_id, false, wire::kReasonBusy);
+            sendEvent(evt::cmdResult(clock_sync::nowUs(), ipc::g_last_seq.load(), c.cmd_id, false, wire::kReasonBusy));
+        }
+    } else if (r == CmdParse::kDuplicateDone) {
+        LOGI(TAG, "CMD id %lu repeated: answering from the dedup table", static_cast<unsigned long>(codec::getU32(p)));
+        sendEvent(evt::cmdResult(clock_sync::nowUs(), ipc::g_last_seq.load(), codec::getU32(p), ok, reason));
+    } else {
+        // duplicate still running: its result goes out when it is done
+    }
+}
+
+void GatewayClient::onStatusReq(const uint8_t* p, size_t len) {
+    if (len != 4U) { return; }
+    wire::StatusPayload st{};
+    st.poll_id = codec::getU32(p);
+    st.op_state = ipc::g_op_state.load();
+    st.fault = ipc::g_fault.load();
+    st.uptime_s = millis() / 1000U;
+    st.rssi_dbm = wifi_mgr::rssi();
+    st.stream_on = stream_on_ ? 1U : 0U;
+    st.unacked = static_cast<uint16_t>((ring_.size() > 0xFFFFU) ? 0xFFFFU : ring_.size());
+    st.last_acked_seq = (last_acked_ < 0) ? 0U : static_cast<uint32_t>(last_acked_);
+    const size_t heap_kb = heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024U;
+    st.free_heap_kb = static_cast<uint16_t>((heap_kb > 0xFFFFU) ? 0xFFFFU : heap_kb);
+    st.fw = FW_VERSION;
+    uint8_t frame[codec::kStatusFrameLen];
+    (void)codec::buildStatus(frame, st);
+    if (!t_.writeAll(frame, sizeof(frame))) { disconnect("STATUS write"); return; }
+    ++status_replies_;
+}
+
+void GatewayClient::sendEvent(const EventRecord& e) {
+    if (state_ != State::kRegistered) { return; }
+    if (!sendFrame(wire::kFrameEvent, e.data, e.len)) { disconnect("EVENT write"); }
+}
+
+void GatewayClient::sendBatches() {
     const PivotConfig cfg = config_store::get();
     const uint8_t* key = reinterpret_cast<const uint8_t*>(cfg.device_token);
     const size_t key_len = strlen(cfg.device_token);
@@ -230,15 +304,7 @@ void GatewayClient::sendBatches(uint32_t) {
         ok = ok && t_.writeAll(tag, sizeof(tag));
         if (!ok) { disconnect("BATCH write"); return; }
         last_sent_ = last;
-        events_.onBatchSent(last);
+        ++batches_;
         if (n < MAX_BATCH_SAMPLES) { return; }
-    }
-}
-
-void GatewayClient::flushEvents() {
-    size_t h = 0U;
-    while (const EventRecord* e = events_.nextUnsent(&h)) {
-        if (!sendFrame(wire::kFrameEvent, e->data, e->len)) { disconnect("EVENT write"); return; }
-        events_.markSent(h);
     }
 }

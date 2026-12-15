@@ -2,21 +2,20 @@
 #include <unity.h>
 
 #include "app/event_builder.h"
-#include "telemetry/event_buffer.h"
 #include "telemetry/packet_codec.h"
 #include "telemetry/ring_buffer.h"
 
 namespace {
 constexpr size_t kBlock = 4;
-uint8_t b0[kBlock * 36];
-uint8_t b1[kBlock * 36];
-uint8_t b2[kBlock * 36];
+uint8_t b0[kBlock * sizeof(wire::Sample)];
+uint8_t b1[kBlock * sizeof(wire::Sample)];
+uint8_t b2[kBlock * sizeof(wire::Sample)];
 uint8_t* blocks[3] = {b0, b1, b2};
 
 void pushSeq(SampleRing& r, uint32_t seq) {
     wire::Sample s{};
     s.seq = seq;
-    uint8_t p[36];
+    uint8_t p[sizeof(wire::Sample)];
     codec::packSample(s, p);
     r.push(p);
 }
@@ -30,7 +29,7 @@ size_t collect(const SampleRing& r, int64_t after, size_t max, uint32_t* out, ui
     const size_t n = r.peekAfter(after, max, spans, &ns, last);
     size_t k = 0;
     for (size_t i = 0; i < ns; ++i) {
-        for (size_t j = 0; j < spans[i].count; ++j) { out[k++] = seqOf(&spans[i].data[j * 36]); }
+        for (size_t j = 0; j < spans[i].count; ++j) { out[k++] = seqOf(&spans[i].data[j * sizeof(wire::Sample)]); }
     }
     TEST_ASSERT_EQUAL_UINT32(n, k);
     return n;
@@ -82,24 +81,16 @@ void test_ack_frees_and_gaps_are_fine() {
     TEST_ASSERT_EQUAL_UINT32(0, collect(r, 9, 100, seqs, &last));
 }
 
-void test_event_buffer_confirm_by_batch_ack() {
-    EventBuffer eb;
-    eb.push(evt::fault(1, 1, 1));
-    eb.push(evt::fault(2, 2, 2));
-    size_t h = 0;
-    const EventRecord* e = eb.nextUnsent(&h);
-    TEST_ASSERT_NOT_NULL(e);
-    eb.markSent(h);
-    eb.onBatchSent(100);          // event 1 was written before the batch ending at seq 100
-    e = eb.nextUnsent(&h);
-    TEST_ASSERT_NOT_NULL(e);
-    eb.markSent(h);               // event 2 written after it: not confirmed yet
-    eb.onAck(100);
-    TEST_ASSERT_EQUAL_UINT32(1, eb.size());
-    eb.onDisconnect();            // event 2 must go out again
-    e = eb.nextUnsent(&h);
-    TEST_ASSERT_NOT_NULL(e);
-    TEST_ASSERT_EQUAL_UINT64(2, codec::getU64(e->data));
+void test_event_layout_matches_python() {
+    // EVENT_HEAD "<QIB" + CMD_RESULT args "<IBB" (wire_v2.py)
+    const EventRecord e = evt::cmdResult(0x0102030405060708ULL, 9, 77, false, wire::kReasonBusy);
+    TEST_ASSERT_EQUAL_UINT8(13 + 6, e.len);
+    TEST_ASSERT_EQUAL_UINT64(0x0102030405060708ULL, codec::getU64(e.data));
+    TEST_ASSERT_EQUAL_UINT32(9, codec::getU32(&e.data[8]));
+    TEST_ASSERT_EQUAL_UINT8(wire::kEvtCmdResult, e.data[12]);
+    TEST_ASSERT_EQUAL_UINT32(77, codec::getU32(&e.data[13]));
+    TEST_ASSERT_EQUAL_UINT8(0, e.data[17]);
+    TEST_ASSERT_EQUAL_UINT8(wire::kReasonBusy, e.data[18]);
 }
 
 int main() {
@@ -107,6 +98,6 @@ int main() {
     RUN_TEST(test_push_peek_across_blocks);
     RUN_TEST(test_overflow_overwrites_oldest_and_wraps);
     RUN_TEST(test_ack_frees_and_gaps_are_fine);
-    RUN_TEST(test_event_buffer_confirm_by_batch_ack);
+    RUN_TEST(test_event_layout_matches_python);
     return UNITY_END();
 }

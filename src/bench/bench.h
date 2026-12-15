@@ -48,6 +48,12 @@ void start();
 void jog(JogTarget t, float v, uint32_t press);
 // Follow-load gain, deg of tilt per mm of CoP (clamped to 0..FOLLOW_GAIN_MAX_DEG_PER_MM).
 void setFollowGain(float deg_per_mm);
+// Session control from the page (what drives PASSIVE / ACTIVE):
+//   kSessServer  follow the game server's STATE (stream_on, mode, difficulty)
+//   kSessOff     no session drive (STOP sets this; it holds until changed)
+//   kSessPassive / kSessActive  run that mode locally at `level` (1..5), server or not
+enum SessCtl : uint8_t { kSessServer = 0, kSessOff, kSessPassive, kSessActive };
+void setSession(SessCtl ctl, uint8_t level);
 // Returns false when the queue is full.
 bool command(Cmd c, int arg_i = 0, float arg_f = 0.0F);
 // JSON status + samples newer than since_seq. Returns the length (0 if it did not fit).
