@@ -29,8 +29,11 @@ void readCredentials(Preferences& p, PivotConfig* c) {
 }
 
 void readRest(Preferences& p, PivotConfig* c) {
-    if (p.getBytesLength("lc_tare") == sizeof(c->lc_tare)) { (void)p.getBytes("lc_tare", c->lc_tare, sizeof(c->lc_tare)); }
-    if (p.getBytesLength("lc_scale") == sizeof(c->lc_scale)) { (void)p.getBytes("lc_scale", c->lc_scale, sizeof(c->lc_scale)); }
+    // Tare / scale saved under another channel mapping belong to other cells: keep the defaults.
+    if (p.getUChar("lc_cal_v", 0U) == LC_CAL_VERSION) {
+        if (p.getBytesLength("lc_tare") == sizeof(c->lc_tare)) { (void)p.getBytes("lc_tare", c->lc_tare, sizeof(c->lc_tare)); }
+        if (p.getBytesLength("lc_scale") == sizeof(c->lc_scale)) { (void)p.getBytes("lc_scale", c->lc_scale, sizeof(c->lc_scale)); }
+    }
     c->imu_off_roll = p.getFloat("imu_off_roll", 0.0F);
     c->imu_off_pitch = p.getFloat("imu_off_pitch", 0.0F);
     c->ble_boot_window_min = p.getUShort("ble_boot_min", c->ble_boot_window_min);
@@ -121,6 +124,7 @@ void saveLoadCal(const float lc_tare[4], const float lc_scale[4]) {
     if (!p.begin(NVS_NAMESPACE, false)) { return; }
     (void)p.putBytes("lc_tare", lc_tare, sizeof(g_cfg.lc_tare));
     (void)p.putBytes("lc_scale", lc_scale, sizeof(g_cfg.lc_scale));
+    (void)p.putUChar("lc_cal_v", LC_CAL_VERSION);
     p.end();
     memcpy(g_cfg.lc_tare, lc_tare, sizeof(g_cfg.lc_tare));
     memcpy(g_cfg.lc_scale, lc_scale, sizeof(g_cfg.lc_scale));

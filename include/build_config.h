@@ -78,8 +78,9 @@ constexpr uint32_t WEB_PUSH_HZ_STREAMING  = 5U;
 // 2000 leaves ~83 KB. The buffer is allocated only once BLE provisioning is off
 // (see net_task.cpp), never while BLE runs.
 // 3 quick power cycles forget Wi-Fi (main.cpp). 0 = off (development: USB resets count).
+// Re-enabled 2026-12-15.
 #ifndef PIVOT_POWER_CYCLE_RESET
-#define PIVOT_POWER_CYCLE_RESET 0
+#define PIVOT_POWER_CYCLE_RESET 1
 #endif
 
 constexpr uint32_t RING_BUFFER_SAMPLES    = 1000U;  // 10 s at 100 Hz, 28 KB (simulator: 2000; TLS needs the heap)
@@ -133,14 +134,26 @@ constexpr uint32_t BLE_START_RETRY_MS     = 5000U; // wait after a failed provis
 constexpr uint32_t I2C_FREQ_HZ            = 400000U;
 constexpr uint8_t  TCA9548A_ADDR          = 0x70U;
 constexpr uint8_t  NAU7802_ADDR           = 0x2AU;
-// Index order FL, FR, BL, BR. On the board: FL = ch2, FR = ch3, BL = ch0, BR = ch1
-// (FR and BL were swapped before 2026-12-14).
-constexpr uint8_t  LOAD_CELL_MUX_CHANNEL[4] = {2U, 3U, 0U, 1U};  // FL, FR, BL, BR
+// Index order FL, FR, BL, BR (F = front, B = back). On the board (2026-12-15):
+// FL = ch3, FR = ch1, BL = ch2, BR = ch0.
+constexpr uint8_t  LOAD_CELL_MUX_CHANNEL[4] = {3U, 1U, 2U, 0U};  // FL, FR, BL, BR
 // Raw-count sign per cell (same order), so that more load reads as more counts.
-constexpr int8_t   LOAD_CELL_SIGN[4] = {1, -1, 1, 1};   // the -1 is the ch3 cell           // FL, FR, BL, BR
+// Only BR (ch0) counts down under load (1 kg / 2 kg per cell, tools/loadcell_offsets.py).
+constexpr int8_t   LOAD_CELL_SIGN[4] = {1, 1, 1, -1};           // FL, FR, BL, BR
 constexpr int32_t  NAU7802_SATURATION_COUNTS = 8300000;          // ~99% of 2^23
 constexpr uint32_t LOAD_CELL_TIMEOUT_MS   = 100U;  // no fresh conversion for this long -> fault
-constexpr float    DEFAULT_LC_SCALE_COUNTS_PER_KG = 20000.0F;   // placeholder until calibrated
+constexpr float    DEFAULT_LC_SCALE_COUNTS_PER_KG = 20000.0F;   // fallback for a zero scale; the simulator's cells
+// Default scale (counts per kg over that cell), FL FR BL BR: fitted gains of the
+// 2026-12-15 afternoon calibration (raw = m * kg + b; +/- 1.0, 1.2, 0.3, 1.4 %).
+// The earlier run1.csv fit was {42846, 40565, 44832, 43996}. Used until a scale is saved.
+constexpr float    DEFAULT_LC_SCALE[4] = {43809.0F, 42096.0F, 44131.0F, 46007.0F};
+// Default tare (raw counts with the board empty), FL FR BL BR: measured 2026-12-15 with
+// the channel mapping above (run1.csv, tools/loadcell_offsets.py). Used until a tare is
+// saved (page Save, Home, CALIBRATE).
+constexpr float    DEFAULT_LC_TARE[4] = {-40731.0F, -124009.0F, -96770.0F, -153814.0F};
+// Bump when the load-cell channels or signs change: tare / scale saved in NVS under an
+// older version are ignored at boot (they belong to other cells).
+constexpr uint8_t  LC_CAL_VERSION = 4U;   // 4 = scale defaults of the 2026-12-15 afternoon calibration
 
 // ---- IMU (src/hal/imu.cpp). Guide: docs/hardware_bringup.md.
 // The board has a BNO08x (BNO080/085/086: accel + gyro + mag), at 0x4A on mux
@@ -277,6 +290,12 @@ constexpr int32_t  HOMING_POS_TOL_COUNTS  = 10;      // "at the target" when pos
 constexpr int32_t  HOMING_FULL_ERR_COUNTS = 100;     // full speed when this far from the target
 constexpr int32_t  HOMING_MIN_TRAVEL_COUNTS = 20;    // the encoder must count at least this much per tilt
 constexpr uint32_t HOMING_IMU_LOST_MS     = 100U;    // no IMU data for this long -> sequence aborted
+// Default homing (page "Home" and the server's CALIBRATE): the same sequence with its own
+// tilt per move, in the page's actuator terms (actuator 1 = M1, "+" = its + button):
+// actuator 1 + to 4 deg, actuator 1 - to 2 deg, back to the centre, actuator 2 - to 4 deg,
+// actuator 2 + to 3.5 deg, back to the centre. Follow / sessions then stay inside these
+// per-side tilts. The page's "Home +/- max tilt" still runs the old symmetric sequence.
+constexpr float    HOMING_CUSTOM_DEG[4]   = {4.0F, 2.0F, 4.0F, 3.5F};   // a1 +, a1 -, a2 -, a2 +
 
 // ADRC tuning per axis (example numbers from main_loop_example.c). TODO: tune on rig.
 // ADRC_B0 = tilt rate at full command [rad/s] = actuator speed at ACT_VOLT_CAP [mm/s] / lever arm [mm].
@@ -316,7 +335,10 @@ constexpr float    FOLLOW_GAIN_MAX_DEG_PER_MM = 0.2F; // largest gain the page m
 // Checked 2026-12-12 from a Follow log: pressing a side sets a "that side down" target.
 // (If the pressed side still rises, the homed max tilt is below the platform's own
 // sag under the load; see docs/bench_build.md.)
-constexpr int8_t   FOLLOW_CH_SIGN[2]      = {1, -1};  // [0] right down, [1] back down
+// 2026-12-15: [1] flipped to +1 after the load cells were remapped (front and back had
+// been swapped, so the old -1 was tuned against reversed cells): pressing FL + FR must
+// drive actuator 2 "+".
+constexpr int8_t   FOLLOW_CH_SIGN[2]      = {1, 1};   // [0] right down, [1] back down
 
 // Session (wire v2, src/bench/bench_io.cpp "session"): what the server's STATE / CMD drive.
 // Session speed cap (fraction of the 24 V supply) per difficulty 0..5: level 1 = 60 %,

@@ -70,7 +70,7 @@ uint8_t LoadCells::beginCell(uint8_t i) {
 void LoadCells::setCalibration(const float tare[4], const float scale[4]) {
     for (int i = 0; i < 4; ++i) {
         tare_[i] = tare[i];
-        scale_[i] = (fabsf(scale[i]) > 1e-6F) ? scale[i] : DEFAULT_LC_SCALE_COUNTS_PER_KG;
+        scale_[i] = (fabsf(scale[i]) > 1e-6F) ? scale[i] : DEFAULT_LC_SCALE[i];
     }
 }
 

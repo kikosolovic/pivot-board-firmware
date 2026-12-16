@@ -27,7 +27,7 @@ void setup() {
     // OTA) and crash loops must not wipe Wi-Fi.
     // Not in the bench build: there every flash / serial-monitor open resets the board
     // (the USB chip's reset reads as power-on), and 3 of those would wipe Wi-Fi.
-    // Disabled for now (PIVOT_POWER_CYCLE_RESET 0): on this board every USB serial open
+    // PIVOT_POWER_CYCLE_RESET 0 turns it off: on this board every USB serial open
     // and every flash resets the chip as "power-on", so development wipes Wi-Fi.
     const bool power_on = (PIVOT_POWER_CYCLE_RESET != 0) && (PIVOT_BENCH == 0) && (esp_reset_reason() == ESP_RST_POWERON);
     const uint32_t boots = power_on ? config_store::bumpBootCounter() : 0U;

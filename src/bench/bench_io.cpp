@@ -114,6 +114,8 @@ struct Shared {
     const char* home_step;
     int32_t home_lim[2][2];
     float home_max_deg;
+    float home_cap[2][2];
+    bool home_custom;
     // Follow load (computed while it runs, read by the web task)
     float fol_gain;      // deg per mm
     float fol_x, fol_y;  // CoP mm, + = right / front
@@ -301,6 +303,9 @@ void scanI2c() {
 //   sweeps   pitch + (left), pitch - (right), back to 0; roll - (up), roll + (down),
 //            back to 0. Each stops when the IMU reaches +/- max tilt; the encoder
 //            count there is that side's limit. Both axes back at 0 -> homed.
+// Default (page Home, server CALIBRATE): the same steps, kSweepsCustom (HOMING_CUSTOM_DEG),
+// its own tilt per side; Follow / sessions are then capped per side at those tilts
+// (Homing::cap). Page "Home +/- max tilt": kSweeps, +/- the page's max tilt.
 // From the moment both axes are measured, the driver refuses any move past the
 // limits (IActuators::setLimits). Tilt-by-axis jog needs homed; raw actuator jog
 // works before (it is how the platform is levelled).
@@ -308,14 +313,29 @@ enum class HStep : uint8_t { kIdle, kSettle, kSweep, kCentre, kFinalCentre };
 
 struct Sweep {
     Axis axis;
-    int8_t sign;
+    int8_t sign;    // axis direction
+    float deg;      // stops at this tilt; 0 = the page's max tilt
     const char* what;
 };
+// Sweeps 0/1 and 2/3: the same axis, opposite ways (homingTick centres after 1 and 3).
 constexpr Sweep kSweeps[4] = {
-    {Axis::kPitch, +1, "pitch + (left)"},
-    {Axis::kPitch, -1, "pitch - (right)"},
-    {Axis::kRoll, -1, "roll - (up)"},
-    {Axis::kRoll, +1, "roll + (down)"},
+    {Axis::kPitch, +1, 0.0F, "pitch + (left)"},
+    {Axis::kPitch, -1, 0.0F, "pitch - (right)"},
+    {Axis::kRoll, -1, 0.0F, "roll - (up)"},
+    {Axis::kRoll, +1, 0.0F, "roll + (down)"},
+};
+// Actuator channel (0 = actuator 1) driven "+"/"-" on the page -> axis and axis direction
+// (axis = ACT_*_DIR * channel).
+constexpr Axis axisOfCh(uint8_t ch) { return (ch == (ACT_ROLL_CHANNEL - 1U)) ? Axis::kRoll : Axis::kPitch; }
+constexpr int8_t axisSignOf(uint8_t ch, int8_t s) {
+    return static_cast<int8_t>(s * ((axisOfCh(ch) == Axis::kRoll) ? ACT_ROLL_DIR : ACT_PITCH_DIR));
+}
+static_assert(axisOfCh(0U) != axisOfCh(1U), "actuators 1 and 2 must drive different axes");
+constexpr Sweep kSweepsCustom[4] = {
+    {axisOfCh(0U), axisSignOf(0U, +1), HOMING_CUSTOM_DEG[0], "actuator 1 +"},
+    {axisOfCh(0U), axisSignOf(0U, -1), HOMING_CUSTOM_DEG[1], "actuator 1 -"},
+    {axisOfCh(1U), axisSignOf(1U, -1), HOMING_CUSTOM_DEG[2], "actuator 2 -"},
+    {axisOfCh(1U), axisSignOf(1U, +1), HOMING_CUSTOM_DEG[3], "actuator 2 +"},
 };
 
 struct Homing {
@@ -324,12 +344,16 @@ struct Homing {
     uint8_t idx = 0U;          // kSweeps index
     uint32_t t0 = 0U;          // step start
     uint32_t imu_lost_ms = 0U; // 0 = IMU fine
-    float max_deg = HOMING_MAX_TILT_DEG;
+    float max_deg = HOMING_MAX_TILT_DEG;   // largest tilt of the sequence (Follow's first cap)
     float speed = 0.6F;        // |u| while tilting, from the page's speed slider
     float tilt0 = 0.0F;        // tilt at the start of a sweep
     int32_t lim[2][2] = {{0, 0}, {0, 0}};   // [axis][0 = negative, 1 = positive], axis counts
+    const Sweep* sweeps = kSweeps;          // kSweeps or kSweepsCustom
+    bool custom = false;
+    float cap[2][2] = {{HOMING_MAX_TILT_DEG, HOMING_MAX_TILT_DEG}, {HOMING_MAX_TILT_DEG, HOMING_MAX_TILT_DEG}};   // deg, like lim
 };
 Homing g_home;
+float sweepDeg(const Sweep& s) { return (s.deg > 0.0F) ? s.deg : g_home.max_deg; }
 std::atomic<uint32_t> g_last_imu_ms{0U};   // last good IMU read (bench_io task)
 
 bool homingActive() { return g_home.step != HStep::kIdle; }
@@ -337,7 +361,7 @@ bool homingActive() { return g_home.step != HStep::kIdle; }
 const char* homingStepName() {
     switch (g_home.step) {
         case HStep::kSettle: return "zeroing";
-        case HStep::kSweep: return kSweeps[g_home.idx].what;
+        case HStep::kSweep: return g_home.sweeps[g_home.idx].what;
         case HStep::kCentre: return "back to centre";
         case HStep::kFinalCentre: return "back to centre";
         case HStep::kIdle: break;
@@ -415,7 +439,7 @@ void followTargets(const float lc_raw[4], float out[5], const float* offsets = n
     float kg[4];
     float total = 0.0F;
     for (int i = 0; i < 4; ++i) {
-        const float sc = (fabsf(g_s.lc_scale[i]) > 1e-6F) ? g_s.lc_scale[i] : DEFAULT_LC_SCALE_COUNTS_PER_KG;
+        const float sc = (fabsf(g_s.lc_scale[i]) > 1e-6F) ? g_s.lc_scale[i] : DEFAULT_LC_SCALE[i];
         kg[i] = fmaxf(0.0F, (lc_raw[i] - g_s.lc_tare[i]) / sc);   // no negative load
         total += kg[i];
     }
@@ -457,11 +481,14 @@ void followTargets(const float lc_raw[4], float out[5], const float* offsets = n
 float followAxisSp(Axis a, const float fol[5]) {
     const uint8_t ch = chOf(a);
     const float t = (ch == 0U) ? fol[3] : fol[4];
-    return static_cast<float>(dirOf(a)) * static_cast<float>(FOLLOW_CH_SIGN[ch]) * t;
+    const float sp = static_cast<float>(dirOf(a)) * static_cast<float>(FOLLOW_CH_SIGN[ch]) * t;
+    const int ax = static_cast<int>(a);
+    return fmaxf(-g_home.cap[ax][0], fminf(g_home.cap[ax][1], sp));   // the homed tilt per side
 }
 
 // Returns false (and says why on the page) when homing cannot start.
-bool homingStart(IActuators& act, int speed_permille, float max_deg, bool* old_homing_req) {
+// custom: the kSweepsCustom sequence (max_deg unused).
+bool homingStart(IActuators& act, int speed_permille, float max_deg, bool* old_homing_req, bool custom = false) {
     *old_homing_req = false;
     act.stopHoming();
     g_jog_target.store(-1);
@@ -473,17 +500,29 @@ bool homingStart(IActuators& act, int speed_permille, float max_deg, bool* old_h
         setMsg("cannot home: actuator fault, clear it first");
         return false;
     }
+    if (custom) {
+        max_deg = 0.0F;
+        for (const float d : HOMING_CUSTOM_DEG) { max_deg = fmaxf(max_deg, d); }
+    }
     if (!(max_deg >= 0.5F) || (max_deg > HOMING_MAX_TILT_LIMIT_DEG)) {
         setMsg("cannot home: max tilt must be 0.5 to %.0f deg", HOMING_MAX_TILT_LIMIT_DEG);
         return false;
     }
     homingInvalidate(act);
     g_home.max_deg = max_deg;
+    g_home.custom = custom;
+    g_home.sweeps = custom ? kSweepsCustom : kSweeps;
+    for (auto& c : g_home.cap) { c[0] = c[1] = max_deg; }
     g_home.speed = fminf(1.0F, fmaxf(0.05F, static_cast<float>(speed_permille) / 1000.0F));
     g_home.step = HStep::kSettle;
     g_home.t0 = millis();
     g_home.imu_lost_ms = 0U;
-    setMsg("homing: hold still, zeroing (max tilt %.1f deg, speed %.0f%%)", max_deg, g_home.speed * 100.0F);
+    if (custom) {
+        setMsg("homing (custom %.1f/%.1f/%.1f/%.1f deg): hold still, zeroing (speed %.0f%%)", HOMING_CUSTOM_DEG[0],
+               HOMING_CUSTOM_DEG[1], HOMING_CUSTOM_DEG[2], HOMING_CUSTOM_DEG[3], g_home.speed * 100.0F);
+    } else {
+        setMsg("homing: hold still, zeroing (max tilt %.1f deg, speed %.0f%%)", max_deg, g_home.speed * 100.0F);
+    }
     return true;
 }
 
@@ -530,21 +569,23 @@ bool homingTick(uint32_t now, bool imu_got, float roll, float pitch, IActuators&
             next(HStep::kSweep);
             break;
         case HStep::kSweep: {
-            const Sweep& sw = kSweeps[h.idx];
+            const Sweep& sw = h.sweeps[h.idx];
             const int ax = static_cast<int>(sw.axis);
-            if ((tilt[ax] * static_cast<float>(sw.sign)) >= h.max_deg) {
+            const float deg = sweepDeg(sw);
+            if ((tilt[ax] * static_cast<float>(sw.sign)) >= deg) {
                 if ((c[ax] * sw.sign) < HOMING_MIN_TRAVEL_COUNTS) {
                     homingFail(act, "%s reached %.1f deg but the encoder read %ld: wrong ACT_ENC_SIGN or no counts", sw.what,
-                               h.max_deg, static_cast<long>(c[ax]));
+                               deg, static_cast<long>(c[ax]));
                     return true;
                 }
                 h.lim[ax][(sw.sign > 0) ? 1 : 0] = c[ax];
-                LOGI(TAG, "homing: %s limit %ld counts", sw.what, static_cast<long>(c[ax]));
+                h.cap[ax][(sw.sign > 0) ? 1 : 0] = deg;
+                LOGI(TAG, "homing: %s limit %ld counts at %.1f deg", sw.what, static_cast<long>(c[ax]), deg);
                 if ((h.idx == 1U) || (h.idx == 3U)) {
                     next(HStep::kCentre);
                 } else {
                     ++h.idx;
-                    h.tilt0 = tilt[static_cast<int>(kSweeps[h.idx].axis)];
+                    h.tilt0 = tilt[static_cast<int>(h.sweeps[h.idx].axis)];
                     next(HStep::kSweep);
                 }
                 break;
@@ -554,7 +595,7 @@ bool homingTick(uint32_t now, bool imu_got, float roll, float pitch, IActuators&
                 return true;
             }
             if (el > HOMING_MOVE_TIMEOUT_MS) {
-                homingFail(act, "%s did not reach %.1f deg in %lu s (at %.2f deg, %ld counts)", sw.what, h.max_deg,
+                homingFail(act, "%s did not reach %.1f deg in %lu s (at %.2f deg, %ld counts)", sw.what, deg,
                            static_cast<unsigned long>(HOMING_MOVE_TIMEOUT_MS / 1000U), tilt[ax], static_cast<long>(c[ax]));
                 return true;
             }
@@ -562,12 +603,12 @@ bool homingTick(uint32_t now, bool imu_got, float roll, float pitch, IActuators&
             break;
         }
         case HStep::kCentre: {
-            const int ax = static_cast<int>(kSweeps[h.idx].axis);
+            const int ax = static_cast<int>(h.sweeps[h.idx].axis);
             u[ax] = posCmd(-c[ax]);
             if (u[ax] == 0.0F) {
                 if (h.idx == 1U) {
                     h.idx = 2U;
-                    h.tilt0 = tilt[static_cast<int>(kSweeps[2].axis)];
+                    h.tilt0 = tilt[static_cast<int>(h.sweeps[2].axis)];
                     next(HStep::kSweep);
                 } else {
                     applyLimits(act);
@@ -585,9 +626,10 @@ bool homingTick(uint32_t now, bool imu_got, float roll, float pitch, IActuators&
             if ((u[0] == 0.0F) && (u[1] == 0.0F)) {
                 h.step = HStep::kIdle;
                 h.homed = true;
-                setMsg("homed: roll %ld..%ld, pitch %ld..%ld counts (+/-%.1f deg)", static_cast<long>(h.lim[0][0]),
-                       static_cast<long>(h.lim[0][1]), static_cast<long>(h.lim[1][0]), static_cast<long>(h.lim[1][1]),
-                       h.max_deg);
+                setMsg("homed%s: roll %ld..%ld counts (-%.1f..+%.1f deg), pitch %ld..%ld counts (-%.1f..+%.1f deg)",
+                       h.custom ? " (custom)" : "", static_cast<long>(h.lim[0][0]), static_cast<long>(h.lim[0][1]),
+                       h.cap[0][0], h.cap[0][1], static_cast<long>(h.lim[1][0]), static_cast<long>(h.lim[1][1]),
+                       h.cap[1][0], h.cap[1][1]);
             } else if (el > HOMING_MOVE_TIMEOUT_MS) {
                 homingFail(act, "could not return to the centre");
                 return true;
@@ -634,6 +676,9 @@ void handleCmd(const QueuedCmd& q, IActuators& act, bool* homing_req) {
             break;
         case kCmdHome:
             (void)homingStart(act, q.arg_i, q.arg_f, homing_req);
+            return;
+        case kCmdHomeCustom:
+            (void)homingStart(act, q.arg_i, 0.0F, homing_req, true);
             return;
         case kCmdZero:
             act.zeroHere();
@@ -831,7 +876,7 @@ void serverCommand(const Command& c, IActuators& act, bool* homing_req) {
             reason = wire::kReasonBusy;
         } else if (!g_sess.selftest_done || (g_sess.fault != FaultCode::kNone)) {
             reason = wire::kReasonInvalidState;
-        } else if (!homingStart(act, static_cast<int>(SESSION_HOME_SPEED * 1000.0F), HOMING_MAX_TILT_DEG, homing_req)) {
+        } else if (!homingStart(act, static_cast<int>(SESSION_HOME_SPEED * 1000.0F), HOMING_MAX_TILT_DEG, homing_req, true)) {
             reason = wire::kReasonInvalidState;   // no IMU / actuator fault (message on the page)
         } else {
             ok = true;
@@ -1451,6 +1496,8 @@ void taskMain(void*) {
         s.home_step = homingStepName();
         memcpy(s.home_lim, g_home.lim, sizeof(s.home_lim));
         s.home_max_deg = g_home.max_deg;
+        memcpy(s.home_cap, g_home.cap, sizeof(s.home_cap));
+        s.home_custom = g_home.custom;
         s.fol_gain = static_cast<float>(g_follow_gain_udeg.load()) * 1e-6F;
         s.fol_x = fol[0];
         s.fol_y = fol[1];
@@ -1608,7 +1655,7 @@ size_t json(char* buf, size_t cap, uint32_t since_seq) {
     o.add("\"act\":{\"c\":[%ld,%ld],\"v\":[%.2f,%.2f],\"h\":%d,\"hm\":%d,\"f\":%u,\"jt\":%d,\"jv\":%.2f,\"sc\":%d,\"enc\":%u,"
           "\"cfg\":{\"drv\":\"%s\",\"rc\":%u,\"rd\":%d,\"pd\":%d,\"es\":[%d,%d],\"cpd\":[%.1f,%.1f],\"cap\":%.1f,"
           "\"lim\":%ld,\"mmpc\":%.5f,\"rev\":[%d,%d]},"
-          "\"hd\":%d,\"ha\":%d,\"hs\":\"%s\",\"hl\":[[%ld,%ld],[%ld,%ld]],\"hmax\":%.1f,\"hdef\":%.1f,\"hlim\":%.1f,"
+          "\"hd\":%d,\"ha\":%d,\"hs\":\"%s\",\"hl\":[[%ld,%ld],[%ld,%ld]],\"hmax\":%.1f,\"hdef\":%.1f,\"hlim\":%.1f,\"hcap\":[[%.1f,%.1f],[%.1f,%.1f]],\"hc\":%d,"
           "\"fl\":{\"g\":%.4f,\"gdef\":%.4f,\"gmax\":%.3f,\"min\":%.1f,\"x\":%.1f,\"y\":%.1f,\"kg\":%.2f,\"t\":[%.2f,%.2f],\"sp\":[%.2f,%.2f],\"u\":[%.2f,%.2f]}},",
           static_cast<long>(a.counts[0]), static_cast<long>(a.counts[1]), jf(a.volts[0]), jf(a.volts[1]),
           a.homed ? 1 : 0, a.homing ? 1 : 0, a.fault, s.jog_target, jf(s.jog_v), s.stall_check ? 1 : 0, s.enc_pins,
@@ -1623,6 +1670,7 @@ size_t json(char* buf, size_t cap, uint32_t since_seq) {
           , s.home_done ? 1 : 0, s.home_active ? 1 : 0, (s.home_step != nullptr) ? s.home_step : "",
           static_cast<long>(s.home_lim[0][0]), static_cast<long>(s.home_lim[0][1]), static_cast<long>(s.home_lim[1][0]),
           static_cast<long>(s.home_lim[1][1]), jf(s.home_max_deg), HOMING_MAX_TILT_DEG, HOMING_MAX_TILT_LIMIT_DEG,
+          jf(s.home_cap[0][0]), jf(s.home_cap[0][1]), jf(s.home_cap[1][0]), jf(s.home_cap[1][1]), s.home_custom ? 1 : 0,
           jf(s.fol_gain), PASSIVE_TILT_DEG_PER_MM, FOLLOW_GAIN_MAX_DEG_PER_MM, FOLLOW_MIN_TOTAL_KG, jf(s.fol_x), jf(s.fol_y),
           jf(s.fol_kg), jf(s.fol_t[0]), jf(s.fol_t[1]), jf(s.fol_sp[0]), jf(s.fol_sp[1]), jf(s.fol_u[0]),
           jf(s.fol_u[1]));

@@ -40,8 +40,8 @@ struct PivotConfig {
 inline void configDefaultsNonCredential(PivotConfig* c) {
     c->schema_ver = CONFIG_SCHEMA_VERSION;
     for (int i = 0; i < 4; ++i) {
-        c->lc_tare[i] = 0.0F;
-        c->lc_scale[i] = DEFAULT_LC_SCALE_COUNTS_PER_KG;
+        c->lc_tare[i] = DEFAULT_LC_TARE[i];
+        c->lc_scale[i] = DEFAULT_LC_SCALE[i];
     }
     c->imu_off_roll = 0.0F;
     c->imu_off_pitch = 0.0F;

@@ -133,8 +133,10 @@
       <div class="num" id="c1">–</div><div class="mut" id="d1"></div></div>
   </div>
   <div class="row">
-    Max tilt <input type="number" id="hmax" min="0.5" max="10" step="0.5" value="3" style="width:64px"> °
-    <button id="home">Home</button><button id="clear">Clear fault</button>
+    <button id="homec" title="actuator 1 + to 4°, actuator 1 − to 2°, centre, actuator 2 − to 4°, actuator 2 + to 3.5°, centre">Home (4 / 2 / 4 / 3.5°)</button>
+    <button id="home">Home ± max tilt</button>
+    <input type="number" id="hmax" min="0.5" max="10" step="0.5" value="3" style="width:64px"> °
+    <button id="clear">Clear fault</button>
     <span id="hstat" class="mut"></span>
   </div>
   <div class="row">
@@ -147,9 +149,11 @@
     <span class="mut">(off = test without working encoders; nothing then stops an actuator at its end stop)</span></div>
   <div class="row mut" id="encpins"></div>
   <div class="mut">Hold a button to move; release to stop. Keys: 1/Q actuator 1 +/−, 2/W actuator 2 +/−, Esc stops.
-    <b>Homing:</b> level the platform with the actuator 1/2 buttons, set the max tilt, press Home and keep clear.
-    It zeroes the load cells, the IMU and the encoders, tilts left/right and up/down until the IMU reads ± max tilt
-    (those encoder counts become the limits) and returns to the centre, at the speed above.
+    <b>Homing:</b> level the platform with the actuator 1/2 buttons, press Home (4 / 2 / 4 / 3.5°) and keep clear.
+    It zeroes the load cells and the encoders (the IMU level stays as saved), then actuator 1 + until the IMU reads 4°,
+    actuator 1 − to 2°, back to the centre, actuator 2 − to 4°, actuator 2 + to 3.5°, back to the centre, at the speed above.
+    The encoder counts at those tilts become the limits; Follow load and the sessions stay inside those tilts on each side.
+    The server's CALIBRATE runs the same sequence. Home ± max tilt: the old sequence, every side to the max tilt next to it.
     Needs the IMU. Until homed only the actuator 1/2 buttons move; once homed nothing moves past the limits.
     STOP aborts it (not homed).
     <b>Follow load:</b> (needs homed) the platform tilts toward the side with the most load, like the release passive mode
@@ -389,9 +393,11 @@ function render(d) {
   }
   let hs = a.ha ? '<span class="warn">homing: ' + a.hs + '…</span>'
     : (a.hd ? '<span class="ok">homed</span> · limits roll ' + a.hl[0][0] + '…' + a.hl[0][1] + ', pitch ' + a.hl[1][0] + '…' + a.hl[1][1] +
-      ' counts (±' + a.hmax + '°)'
-      : '<span class="warn">not homed</span>: level it with actuator 1/2, then Home');
+      ' counts (' + (a.hc ? 'roll −' + a.hcap[0][0] + '/+' + a.hcap[0][1] + '°, pitch −' + a.hcap[1][0] + '/+' + a.hcap[1][1] + '°'
+        : '±' + a.hmax + '°') + ')'
+      : '<span class="warn">not homed</span>: level it with actuator 1/2, then Home (4 / 2 / 4 / 3.5°)');
   $('home').disabled = !!a.ha;
+  $('homec').disabled = !!a.ha;
   document.querySelectorAll('[data-jog="2"],[data-jog="3"]').forEach((b) => { b.disabled = !a.hd || !!a.ha; });
   document.querySelectorAll('[data-jog="0"],[data-jog="1"]').forEach((b) => { b.disabled = !!a.ha; });
   // control loop timing (target 100 Hz = 10000 µs per tick)
@@ -533,6 +539,7 @@ $('n_plain').onclick = () => cmd('secure', { on: 0 });
 function stopAll() { idRun = null; followOff(); jogStop(); cmd('stop'); }
 $('stopall').onclick = stopAll;
 $('home').onclick = () => cmd('home', { cell: Math.round(speed() * 1000), kg: $('hmax').value });
+$('homec').onclick = () => cmd('home_custom', { cell: Math.round(speed() * 1000) });
 $('clear').onclick = () => cmd('clear');
 
 // ---------------------------------------------------------------- identification

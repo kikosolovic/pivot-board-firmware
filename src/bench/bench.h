@@ -39,6 +39,7 @@ enum Cmd : uint8_t {
     kCmdScanI2c,       // list I2C devices on the bus and on every mux channel
     kCmdReinit,        // re-run sensor init (after re-plugging)
     kCmdStallCheck,    // arg_i = 1 on, 0 off
+    kCmdHomeCustom,    // homing with HOMING_CUSTOM_DEG (a1 +, a1 -, a2 -, a2 +); arg_i = speed permille
 };
 
 void start();
