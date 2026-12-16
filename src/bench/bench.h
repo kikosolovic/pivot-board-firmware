@@ -40,6 +40,7 @@ enum Cmd : uint8_t {
     kCmdReinit,        // re-run sensor init (after re-plugging)
     kCmdStallCheck,    // arg_i = 1 on, 0 off
     kCmdHomeCustom,    // homing with HOMING_CUSTOM_DEG (a1 +, a1 -, a2 -, a2 +); arg_i = speed permille
+    kCmdPattern,       // pre-programmed sequence: arg_i = motion_pattern::Type (0 = off), arg_f = speed 0..1
 };
 
 void start();

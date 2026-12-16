@@ -297,6 +297,14 @@ constexpr uint32_t HOMING_IMU_LOST_MS     = 100U;    // no IMU data for this lon
 // per-side tilts. The page's "Home +/- max tilt" still runs the old symmetric sequence.
 constexpr float    HOMING_CUSTOM_DEG[4]   = {4.0F, 2.0F, 4.0F, 3.5F};   // a1 +, a1 -, a2 -, a2 +
 
+// ---- Pre-programmed sequences (page; src/control/motion_pattern.h). Need homed; repeat
+// until Off / STOP. Targets are fractions of the homed tilt on each side, held by the
+// same ADRC as Follow load; the page's speed slider (at start) caps the output.
+constexpr float    SEQ_AMPLITUDE          = 0.8F;    // fraction of the homed tilt used (margin to the encoder limits)
+constexpr float    SEQ_MOVE_S             = 3.0F;    // one waypoint move (left -> right, corner -> corner)
+constexpr float    SEQ_DWELL_S            = 1.5F;    // pause at each waypoint
+constexpr float    SEQ_CIRCLE_S           = 16.0F;   // one lap of the circle
+
 // ADRC tuning per axis (example numbers from main_loop_example.c). TODO: tune on rig.
 // ADRC_B0 = tilt rate at full command [rad/s] = actuator speed at ACT_VOLT_CAP [mm/s] / lever arm [mm].
 constexpr float    ADRC_B0                = 20.0F;

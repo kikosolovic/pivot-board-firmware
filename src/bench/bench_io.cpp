@@ -23,6 +23,7 @@
 #include "control/attitude_estimator.h"
 #include "control/balance_algo/adrc_balance.h"
 #include "control/disturbance.h"
+#include "control/motion_pattern.h"
 #include "control/safety_monitor.h"
 #include "hal/actuators.h"
 #include "hal/estop.h"
@@ -136,6 +137,11 @@ struct Shared {
     uint8_t sess_ctl;     // SessCtl
     uint8_t sess_level;   // page active-mode level 1..5
     bool sess_held;       // ADRC hold zone active     // the session is driving the actuators
+    uint8_t pat_type;     // pre-programmed sequence (motion_pattern::Type), 0 = off
+    bool pat_run;         // it is driving right now
+    uint8_t pat_step;
+    uint32_t pat_laps;
+    float pat_t[2];       // its target, deg: right side down, back down
     const char* sess_why;// why it is not (or what it does)
     uint32_t wire_seq;   // telemetry sample seq
     uint32_t sample_drops, overruns;
@@ -353,6 +359,9 @@ struct Homing {
     float cap[2][2] = {{HOMING_MAX_TILT_DEG, HOMING_MAX_TILT_DEG}, {HOMING_MAX_TILT_DEG, HOMING_MAX_TILT_DEG}};   // deg, like lim
 };
 Homing g_home;
+// Pre-programmed sequence (page). Control task only.
+motion_pattern::Pattern g_pat;
+float g_pat_umax = 0.6F;   // |u| cap, the page's speed slider when it started
 float sweepDeg(const Sweep& s) { return (s.deg > 0.0F) ? s.deg : g_home.max_deg; }
 std::atomic<uint32_t> g_last_imu_ms{0U};   // last good IMU read (bench_io task)
 
@@ -378,6 +387,7 @@ void homingFail(IActuators& act, const char* fmt, ...) {
     va_end(ap);
     g_home.step = HStep::kIdle;
     g_home.homed = false;
+    g_pat.stop();
     act.clearLimits();
     LOGE(TAG, "homing failed: %s", tmp);
     setMsg("homing failed: %s", tmp);
@@ -386,6 +396,7 @@ void homingFail(IActuators& act, const char* fmt, ...) {
 void homingInvalidate(IActuators& act) {
     g_home.step = HStep::kIdle;
     g_home.homed = false;
+    g_pat.stop();   // its targets are fractions of the homed range
     act.clearLimits();
 }
 
@@ -484,6 +495,17 @@ float followAxisSp(Axis a, const float fol[5]) {
     const float sp = static_cast<float>(dirOf(a)) * static_cast<float>(FOLLOW_CH_SIGN[ch]) * t;
     const int ax = static_cast<int>(a);
     return fmaxf(-g_home.cap[ax][0], fminf(g_home.cap[ax][1], sp));   // the homed tilt per side
+}
+
+// Pre-programmed sequence: fraction of the homed range (-1..1) on physical channel ch
+// (0 = right side down, 1 = back down, as fol[3] / fol[4]) -> physical deg, using the
+// homed tilt of the side it goes to.
+float patternDeg(uint8_t ch, float frac) {
+    const Axis a = (chOf(Axis::kRoll) == ch) ? Axis::kRoll : Axis::kPitch;
+    const int s = dirOf(a) * static_cast<int>(FOLLOW_CH_SIGN[ch]);   // physical -> axis sign
+    const int ax = static_cast<int>(a);
+    const float cap = ((static_cast<float>(s) * frac) > 0.0F) ? g_home.cap[ax][1] : g_home.cap[ax][0];
+    return frac * cap * SEQ_AMPLITUDE;
 }
 
 // Returns false (and says why on the page) when homing cannot start.
@@ -667,6 +689,7 @@ void handleCmd(const QueuedCmd& q, IActuators& act, bool* homing_req) {
                 g_sess_ctl.store(kSessOff);   // the session stays off until Server / Passive / Active
                 LOGI(TAG, "STOP: session held off");
             }
+            g_pat.stop();
             if (homingActive()) {
                 homingInvalidate(act);
                 setMsg("homing stopped: not homed");
@@ -771,6 +794,26 @@ void handleCmd(const QueuedCmd& q, IActuators& act, bool* homing_req) {
         case kCmdReinit:
             g_req_reinit.store(true);
             setMsg("re-initialising sensors");
+            return;
+        case kCmdPattern:
+            if (q.arg_i <= 0) {
+                g_pat.stop();
+                setMsg("sequence off");
+            } else if (q.arg_i >= motion_pattern::kTypeCount) {
+                setMsg("unknown sequence %d", q.arg_i);
+            } else if (!g_home.homed) {
+                setMsg("cannot start the sequence: not homed (Home first)");
+            } else if (act.fault() != kActOk) {
+                setMsg("cannot start the sequence: actuator fault, clear it first");
+            } else {
+                g_jog_target.store(-1);
+                g_pat_umax = fminf(1.0F, fmaxf(0.05F, q.arg_f));
+                g_pat.configure(SEQ_MOVE_S, SEQ_DWELL_S, SEQ_CIRCLE_S);
+                g_pat.start(static_cast<uint8_t>(q.arg_i));
+                LOGI(TAG, "sequence %s, speed %.0f%%", motion_pattern::name(g_pat.type()), g_pat_umax * 100.0F);
+                setMsg("sequence: %s (speed %.0f%%, %.0f%% of the homed range): STOP or Off ends it",
+                       motion_pattern::name(g_pat.type()), g_pat_umax * 100.0F, SEQ_AMPLITUDE * 100.0F);
+            }
             return;
         case kCmdStallCheck:
             act.setStallCheck(q.arg_i != 0);
@@ -1338,7 +1381,7 @@ void taskMain(void*) {
                 st[1] = afol[4];
             }
             (void)maxd;
-            if (jt >= 0) {
+            if ((jt >= 0) || g_pat.active()) {
                 sess_why = "page control has priority";
             } else if (!g_home.homed) {
                 sess_why = "not homed: CALIBRATE (or Home) first";
@@ -1358,12 +1401,29 @@ void taskMain(void*) {
             sess_why = "homing";
         }
 
+        // Pre-programmed sequence (page): ends on a fault or lost homing; pauses (no
+        // time passes) while a page jog / Follow runs or the IMU is out.
+        float pt[2] = {0.0F, 0.0F};   // [0] right side down, [1] back down, deg
+        bool pat_run = false;
+        if (g_pat.active()) {
+            if (!g_home.homed || (g_sess.fault != FaultCode::kNone) || (act.fault() != kActOk)) {
+                g_pat.stop();
+                setMsg("sequence stopped: %s", !g_home.homed ? "not homed" : "fault");
+            } else if ((jt < 0) && got && !homing_req) {
+                const motion_pattern::Point p = g_pat.update(kTickS);
+                pt[0] = patternDeg(0U, p.x);
+                pt[1] = patternDeg(1U, p.y);
+                pat_run = true;
+            }
+        }
+
         float fsp[2] = {0.0F, 0.0F}, fu[2] = {0.0F, 0.0F};
         const bool fol_run = (jt == kJogFollow) && got && lc_ok;
-        const bool adrc_on = fol_run || sess_drive;
+        const bool adrc_on = fol_run || sess_drive || pat_run;
         bool held = false;
         if (adrc_on) {
-            const float tgt[5] = {0.0F, 0.0F, 0.0F, fol_run ? fol[3] : st[0], fol_run ? fol[4] : st[1]};
+            const float tgt[5] = {0.0F, 0.0F, 0.0F, fol_run ? fol[3] : (pat_run ? pt[0] : st[0]),
+                                  fol_run ? fol[4] : (pat_run ? pt[1] : st[1])};
             fsp[0] = followAxisSp(Axis::kRoll, tgt);
             fsp[1] = followAxisSp(Axis::kPitch, tgt);
             if (!adrc_was_on) { g_adrc->reset(roll * kDegToRad, pitch * kDegToRad); }   // no kick at start
@@ -1388,7 +1448,8 @@ void taskMain(void*) {
             } else {
                 const BalanceOutputs bo = g_adrc->step(bi);
                 // Page Follow: the page's speed slider caps |u|; the session: by difficulty.
-                const float cap = fol_run ? fabsf(jv) : SESSION_UMAX_BY_LEVEL[(difficulty <= 5U) ? difficulty : 5U];
+                const float cap = fol_run ? fabsf(jv)
+                                  : (pat_run ? g_pat_umax : SESSION_UMAX_BY_LEVEL[(difficulty <= 5U) ? difficulty : 5U]);
                 fu[0] = fmaxf(-cap, fminf(cap, bo.u_roll));
                 fu[1] = fmaxf(-cap, fminf(cap, bo.u_pitch));
             }
@@ -1402,7 +1463,7 @@ void taskMain(void*) {
         } else if (!homing_req) {
             // Exactly one write per channel per tick (the stall timer and the reversal
             // dead time look at consecutive writes).
-            if ((jt == kJogFollow) || ((jt < 0) && sess_drive)) {   // holds still (0) while the IMU or a load cell is out
+            if ((jt == kJogFollow) || ((jt < 0) && (sess_drive || pat_run))) {   // holds still (0) while the IMU or a load cell is out
                 act.write(Axis::kRoll, fu[0]);
                 act.write(Axis::kPitch, fu[1]);
             } else if ((jt == kJogRoll) || (jt == kJogPitch)) {
@@ -1415,7 +1476,7 @@ void taskMain(void*) {
         }
         // Sensor re-init blocks the bus for a while: only when nothing moves, or when
         // Follow load is holding still because the load cells stopped.
-        g_allow_autoinit.store((((jt < 0) && !homing_req && !sess_drive) || ((jt == kJogFollow) && !lc_ok) ||
+        g_allow_autoinit.store((((jt < 0) && !homing_req && !sess_drive && !g_pat.active()) || ((jt == kJogFollow) && !lc_ok) ||
                                 (sess_drive && !lc_ok)) && !homingActive());
         ActuatorStatus as{};
         act.status(&as);
@@ -1522,6 +1583,12 @@ void taskMain(void*) {
         s.sess_level = g_sess_level.load();
         s.sess_held = held;
         s.sess_why = sess_why;
+        s.pat_type = g_pat.type();
+        s.pat_run = pat_run;
+        s.pat_step = g_pat.step();
+        s.pat_laps = g_pat.laps();
+        s.pat_t[0] = pt[0];
+        s.pat_t[1] = pt[1];
         s.wire_seq = g_sess.seq;
         s.sample_drops = g_sess.drops;
         s.overruns = g_sess.overruns;
@@ -1684,6 +1751,9 @@ size_t json(char* buf, size_t cap, uint32_t since_seq) {
           s.sess_held ? 1 : 0,
           static_cast<unsigned long>(s.wire_seq), static_cast<unsigned long>(s.sample_drops),
           static_cast<unsigned long>(s.overruns), jf(s.wire_roll), jf(s.wire_pitch), clock_sync::synced() ? 1 : 0);
+    o.add("\"pat\":{\"type\":%u,\"name\":\"%s\",\"run\":%d,\"step\":%u,\"laps\":%lu,\"t\":[%.2f,%.2f],\"amp\":%.2f},",
+          s.pat_type, motion_pattern::name(s.pat_type), s.pat_run ? 1 : 0, s.pat_step, static_cast<unsigned long>(s.pat_laps),
+          jf(s.pat_t[0]), jf(s.pat_t[1]), SEQ_AMPLITUDE);
     {
         const ipc::NetStatus n = ipc::readNetStatus();
         o.add("\"net\":{\"on\":%d,\"secure\":%d,\"creds\":%d,\"wifi\":%d,\"reg\":%d,\"stream\":%d,\"key\":%d,"

@@ -32,7 +32,7 @@ constexpr NamedCmd kCmds[] = {
     {"scale_total", bench_io::kCmdScaleTotal}, {"level", bench_io::kCmdLevel},
     {"save", bench_io::kCmdSave},           {"scan", bench_io::kCmdScanI2c},
     {"reinit", bench_io::kCmdReinit},       {"stall", bench_io::kCmdStallCheck},
-    {"home_custom", bench_io::kCmdHomeCustom},
+    {"home_custom", bench_io::kCmdHomeCustom}, {"pattern", bench_io::kCmdPattern},
 };
 
 const char kNoPage[] =

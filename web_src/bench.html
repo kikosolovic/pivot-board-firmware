@@ -162,6 +162,21 @@
     It stays on until you press it again, STOP, Esc or switch away from this tab.</div>
 </section>
 
+<section id="patcard">
+  <h2>Pre-programmed sequences <small>repeat inside the homed range</small></h2>
+  <div class="row">
+    <button class="sm" data-pat="0">Off</button>
+    <button class="sm" data-pat="1" title="left side down, right side down, level, front down, back down, level, repeat">Left-right, front-back</button>
+    <button class="sm" data-pat="2" title="a smooth circle around the centre, one lap every 16 s">Circle</button>
+    <button class="sm" data-pat="3" title="FL, FR, BR, BL corners down in turn, pausing at each">Corners</button>
+  </div>
+  <div class="row"><span id="patstat" class="mut">–</span></div>
+  <div class="mut">Needs homed. Starts from level and repeats until Off or STOP; a fault or losing homing ends it.
+    Moves to 80 % of the tilt homed on each side (3 s per move, 1.5 s pause at each point; the circle takes 16 s a lap), held by
+    the same ADRC as Follow load. The speed slider (Actuators) caps the output when you start it: press the sequence again to
+    apply a new speed. Page jog / Follow pause it; it takes priority over the session (Passive / Active).</div>
+</section>
+
 <section>
   <h2>Identify actuators <small>which actuator tilts which axis</small></h2>
   <div class="mut">Start near level, platform empty. Each test drives “+” for 1 s, measures, then drives back.
@@ -377,9 +392,20 @@ function renderSession(d) {
   $('n_err').textContent = n.err || '–';
 }
 
+function renderPat(d) {
+  const p = d.pat;
+  if (!p) { $('patcard').style.display = 'none'; return; }
+  document.querySelectorAll('button[data-pat]').forEach((b) => b.classList.toggle('on', Number(b.dataset.pat) === p.type));
+  $('patstat').innerHTML = p.type === 0 ? 'off'
+    : (p.run ? '<span class="ok">running</span>' : '<span class="warn">paused</span>') + ': ' + p.name +
+      ' · lap ' + (p.laps + 1) + (p.type !== 2 ? ', point ' + (p.step + 1) : '') +
+      ' · target right down ' + f(p.t[0], 2) + '°, back down ' + f(p.t[1], 2) + '°';
+}
+
 function render(d) {
   $('msg').textContent = d.msg || '';
   renderSession(d);
+  renderPat(d);
   $('scanout').textContent = d.scan || '–';
   const il = (b, n) => (d.i2c & b ? '<b class="ok">' + n + ' 1</b>' : '<b class="bad">' + n + ' 0 (LOW)</b>');
   $('i2clive').innerHTML = il(1, 'SDA (GPIO21)') + ' &nbsp; ' + il(2, 'SCL (GPIO22)');
@@ -526,6 +552,9 @@ $('follow').onclick = () => { if (followTimer) followOff(); else followOn(); };
 $('fgain').onchange = () => post('/api/jog', { g: fgain().toFixed(4) });
 document.addEventListener('visibilitychange', () => { if (document.hidden) followOff(); });
 $('s_clear').onclick = () => cmd('clear');
+document.querySelectorAll('button[data-pat]').forEach((b) => {
+  b.onclick = () => cmd('pattern', { cell: b.dataset.pat, kg: speed().toFixed(3) });
+});
 document.querySelectorAll('button[data-m]').forEach((b) => { b.onclick = () => cmd('session', { m: b.dataset.m }); });
 document.querySelectorAll('button.lv').forEach((b) => {
   b.onclick = () => {
