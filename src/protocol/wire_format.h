@@ -74,6 +74,7 @@ enum SampleFlag : uint16_t {
     kFlagQueueDropped  = 1U << 3,   // an unacked sample was lost before this one
     kFlagDisturbance   = 1U << 4,   // disturbance offsets are non-zero
     kFlagCalibrating   = 1U << 5,
+    kFlagPattern       = 1U << 6,   // a pre-programmed sequence (PATTERN) is active
 };
 
 // STATE.mode
@@ -148,8 +149,10 @@ static_assert(sizeof(StatusPayload) == 23U, "status");
 enum CmdCode : uint8_t {
     kCmdCalibrate  = 2U,
     kCmdClearFault = 7U,
+    kCmdPattern    = 9U,   // args: pattern u8 (0 off, 1..3 = motion_pattern::Type), speed u8 (% 5..100, 0 = default)
 };
 constexpr size_t kCmdHeadLen = 5U;
+constexpr size_t kCmdMaxArgs = 4U;   // args kept per command (the rest is ignored)
 
 // ---------------------------------------------------------------- EVENT
 // payload: t_us u64 | seq_at u32 | event u8 | args...
@@ -158,6 +161,7 @@ enum EventCode : uint8_t {
     kEvtCmdResult         = 2U,  // cmd_id u32, ok u8, reason u8
     kEvtCalibrationResult = 3U,  // ok u8, reason u8, roll_offset i16, pitch_offset i16 (0.01 deg)
     kEvtFault             = 4U,  // code u16
+    kEvtPattern           = 5U,  // pattern u8 (0 = off), speed u8 (%): sent on every start / stop / change
 };
 
 constexpr size_t kEventHeaderLen = 13U;  // t_us + seq_at + event

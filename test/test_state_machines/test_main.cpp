@@ -72,6 +72,26 @@ void test_command_dedupe() {
     TEST_ASSERT_TRUE(h.onFrame(f, 4, &c, &ok, &reason) == CmdParse::kMalformed);
 }
 
+void test_command_args() {
+    CommandHandler h;
+    uint8_t f[7];
+    codec::putU32(f, 5);
+    f[4] = wire::kCmdPattern;
+    f[5] = 2;
+    f[6] = 40;
+    Command c{};
+    bool ok = false;
+    uint8_t reason = 0;
+    TEST_ASSERT_TRUE(h.onFrame(f, 7, &c, &ok, &reason) == CmdParse::kNew);
+    TEST_ASSERT_EQUAL_UINT8(wire::kCmdPattern, c.cmd);
+    TEST_ASSERT_EQUAL_UINT8(2, c.args_len);
+    TEST_ASSERT_EQUAL_UINT8(2, c.args[0]);
+    TEST_ASSERT_EQUAL_UINT8(40, c.args[1]);
+    codec::putU32(f, 6);
+    TEST_ASSERT_TRUE(h.onFrame(f, 5, &c, &ok, &reason) == CmdParse::kNew);
+    TEST_ASSERT_EQUAL_UINT8(0, c.args_len);
+}
+
 void test_command_dedupe_keeps_last_64() {
     CommandHandler h;
     uint8_t f[5];
@@ -124,6 +144,7 @@ int main() {
     RUN_TEST(test_conn_sm);
     RUN_TEST(test_ble_policy);
     RUN_TEST(test_command_dedupe);
+    RUN_TEST(test_command_args);
     RUN_TEST(test_command_dedupe_keeps_last_64);
     RUN_TEST(test_safety_priorities);
     return UNITY_END();

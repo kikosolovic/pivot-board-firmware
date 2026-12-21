@@ -50,6 +50,8 @@ enum class FaultCode : uint16_t {
 struct Command {
     uint32_t cmd_id;
     uint8_t cmd;            // wire::CmdCode
+    uint8_t args_len;       // bytes after cmd, at most wire::kCmdMaxArgs kept
+    uint8_t args[4];
 };
 
 // One EVENT payload: t_us u64 | seq_at u32 | event u8 | args.

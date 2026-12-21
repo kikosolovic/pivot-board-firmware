@@ -674,6 +674,41 @@ std::atomic<bool> g_req_reinit{false};
 std::atomic<bool> g_allow_autoinit{true};   // control: nothing moves (init blocks the bus)
 std::atomic<bool> g_clear_fault_req{false}; // page "Clear fault": also the session's latched fault
 
+// Starts (type 1..3) or stops (type 0) a pre-programmed sequence: the page's buttons and
+// the server's CMD PATTERN. umax: speed 0..1 (|u| cap). Returns a wire reason code
+// (kReasonOk when it started / stopped); says what happened on the page.
+uint8_t patternCommand(int type, float umax, IActuators& act, const char* who) {
+    if (type <= 0) {
+        g_pat.stop();
+        setMsg("sequence off (%s)", who);
+        return wire::kReasonOk;
+    }
+    if (type >= motion_pattern::kTypeCount) {
+        setMsg("unknown sequence %d (%s)", type, who);
+        return wire::kReasonBadArgs;
+    }
+    if (homingActive()) {
+        setMsg("cannot start the sequence: homing runs");
+        return wire::kReasonBusy;
+    }
+    if (!g_home.homed) {
+        setMsg("cannot start the sequence: not homed (Home / CALIBRATE first)");
+        return wire::kReasonInvalidState;
+    }
+    if (act.fault() != kActOk) {
+        setMsg("cannot start the sequence: actuator fault, clear it first");
+        return wire::kReasonInvalidState;
+    }
+    g_jog_target.store(-1);
+    g_pat_umax = fminf(1.0F, fmaxf(0.05F, umax));
+    g_pat.configure(SEQ_MOVE_S, SEQ_DWELL_S, SEQ_CIRCLE_S);
+    g_pat.start(static_cast<uint8_t>(type));
+    LOGI(TAG, "sequence %s, speed %.0f%% (%s)", motion_pattern::name(g_pat.type()), g_pat_umax * 100.0F, who);
+    setMsg("sequence: %s (%s, speed %.0f%%, %.0f%% of the homed range): STOP or Off ends it",
+           motion_pattern::name(g_pat.type()), who, g_pat_umax * 100.0F, SEQ_AMPLITUDE * 100.0F);
+    return wire::kReasonOk;
+}
+
 void handleCmd(const QueuedCmd& q, IActuators& act, bool* homing_req) {
     Shared& s = g_s;
     if (homingActive() && (q.c != kCmdStop) && (q.c != kCmdScanI2c)) {
@@ -796,24 +831,7 @@ void handleCmd(const QueuedCmd& q, IActuators& act, bool* homing_req) {
             setMsg("re-initialising sensors");
             return;
         case kCmdPattern:
-            if (q.arg_i <= 0) {
-                g_pat.stop();
-                setMsg("sequence off");
-            } else if (q.arg_i >= motion_pattern::kTypeCount) {
-                setMsg("unknown sequence %d", q.arg_i);
-            } else if (!g_home.homed) {
-                setMsg("cannot start the sequence: not homed (Home first)");
-            } else if (act.fault() != kActOk) {
-                setMsg("cannot start the sequence: actuator fault, clear it first");
-            } else {
-                g_jog_target.store(-1);
-                g_pat_umax = fminf(1.0F, fmaxf(0.05F, q.arg_f));
-                g_pat.configure(SEQ_MOVE_S, SEQ_DWELL_S, SEQ_CIRCLE_S);
-                g_pat.start(static_cast<uint8_t>(q.arg_i));
-                LOGI(TAG, "sequence %s, speed %.0f%%", motion_pattern::name(g_pat.type()), g_pat_umax * 100.0F);
-                setMsg("sequence: %s (speed %.0f%%, %.0f%% of the homed range): STOP or Off ends it",
-                       motion_pattern::name(g_pat.type()), g_pat_umax * 100.0F, SEQ_AMPLITUDE * 100.0F);
-            }
+            (void)patternCommand(q.arg_i, q.arg_f, act, "page");
             return;
         case kCmdStallCheck:
             act.setStallCheck(q.arg_i != 0);
@@ -910,7 +928,7 @@ bool clearSessionFault() {
     return true;
 }
 
-// Server CMD (CALIBRATE, CLEAR_FAULT): exactly one CMD_RESULT each.
+// Server CMD (CALIBRATE, CLEAR_FAULT, PATTERN): exactly one CMD_RESULT each.
 void serverCommand(const Command& c, IActuators& act, bool* homing_req) {
     bool ok = false;
     uint8_t reason = wire::kReasonOk;
@@ -932,6 +950,22 @@ void serverCommand(const Command& c, IActuators& act, bool* homing_req) {
         ok = clearSessionFault();
         reason = ok ? wire::kReasonOk : wire::kReasonInvalidState;
         if (ok) { setMsg("fault cleared by the server"); }
+    } else if (c.cmd == wire::kCmdPattern) {
+        // args: pattern u8, speed u8 (% 5..100, 0 or missing = SEQ_SERVER_SPEED)
+        if (c.args_len < 1U) {
+            reason = wire::kReasonBadArgs;
+        } else if (g_sess.fault != FaultCode::kNone) {
+            reason = wire::kReasonInvalidState;
+        } else {
+            const uint8_t pct = (c.args_len >= 2U) ? c.args[1] : 0U;
+            const float umax = (pct == 0U) ? SEQ_SERVER_SPEED : (static_cast<float>(pct) / 100.0F);
+            if (pct > 100U) {
+                reason = wire::kReasonBadArgs;
+            } else {
+                reason = patternCommand(c.args[0], umax, act, "server");
+                ok = (reason == wire::kReasonOk);
+            }
+        }
     } else {
         reason = wire::kReasonUnknownCmd;
     }
@@ -1416,6 +1450,17 @@ void taskMain(void*) {
                 pat_run = true;
             }
         }
+        // Tell the server whenever the sequence starts, stops or changes (any cause).
+        {
+            static uint8_t last_type = motion_pattern::kOff;
+            static float last_umax = 0.0F;
+            if ((g_pat.type() != last_type) || (g_pat.active() && (g_pat_umax != last_umax))) {
+                last_type = g_pat.type();
+                last_umax = g_pat_umax;
+                (void)ipc::postEvent(evt::pattern(nowUs(), g_sess.seq, last_type,
+                                                  last_type ? static_cast<uint8_t>(lroundf(g_pat_umax * 100.0F)) : 0U));
+            }
+        }
 
         float fsp[2] = {0.0F, 0.0F}, fu[2] = {0.0F, 0.0F};
         const bool fol_run = (jt == kJogFollow) && got && lc_ok;
@@ -1503,6 +1548,7 @@ void taskMain(void*) {
             if (g_sess.drop_flag) { fl |= wire::kFlagQueueDropped; }
             if (g_sess.dist.nonZero()) { fl |= wire::kFlagDisturbance; }
             if (g_sess.op == OpState::kCalibrating) { fl |= wire::kFlagCalibrating; }
+            if (g_pat.active()) { fl |= wire::kFlagPattern; }
             w.flags = fl;
             if (ipc::ready()) {
                 if (ipc::postSample(w)) {

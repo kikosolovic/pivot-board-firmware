@@ -24,6 +24,9 @@ CmdParse CommandHandler::onFrame(const uint8_t* p, size_t len, Command* cmd, boo
     e = Entry{id, true, false, false, 0U};
     cmd->cmd_id = id;
     cmd->cmd = p[4];
+    const size_t n = len - wire::kCmdHeadLen;
+    cmd->args_len = static_cast<uint8_t>((n < wire::kCmdMaxArgs) ? n : wire::kCmdMaxArgs);
+    for (size_t i = 0U; i < cmd->args_len; ++i) { cmd->args[i] = p[wire::kCmdHeadLen + i]; }
     return CmdParse::kNew;
 }
 

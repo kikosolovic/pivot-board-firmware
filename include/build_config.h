@@ -304,6 +304,7 @@ constexpr float    SEQ_AMPLITUDE          = 0.8F;    // fraction of the homed ti
 constexpr float    SEQ_MOVE_S             = 3.0F;    // one waypoint move (left -> right, corner -> corner)
 constexpr float    SEQ_DWELL_S            = 1.5F;    // pause at each waypoint
 constexpr float    SEQ_CIRCLE_S           = 16.0F;   // one lap of the circle
+constexpr float    SEQ_SERVER_SPEED       = 0.6F;    // server CMD PATTERN without a speed arg (0..1)
 
 // ADRC tuning per axis (example numbers from main_loop_example.c). TODO: tune on rig.
 // ADRC_B0 = tilt rate at full command [rad/s] = actuator speed at ACT_VOLT_CAP [mm/s] / lever arm [mm].

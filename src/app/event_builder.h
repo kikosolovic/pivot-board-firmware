@@ -44,6 +44,11 @@ inline EventRecord calibrationResult(uint64_t t, uint32_t s, bool ok, uint8_t re
     return make(t, s, wire::kEvtCalibrationResult, a, sizeof(a));
 }
 
+inline EventRecord pattern(uint64_t t, uint32_t s, uint8_t type, uint8_t speed_pct) {
+    const uint8_t a[2] = {type, speed_pct};
+    return make(t, s, wire::kEvtPattern, a, sizeof(a));
+}
+
 inline EventRecord fault(uint64_t t, uint32_t s, uint16_t code) {
     uint8_t a[2];
     codec::putU16(a, code);
