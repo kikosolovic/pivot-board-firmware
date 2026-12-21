@@ -7,7 +7,7 @@ static_assert(sizeof(mbedtls_gcm_context) <= 512U, "AesGcm storage too small");
 
 namespace {
 mbedtls_gcm_context* ctx(uint8_t* s) { return reinterpret_cast<mbedtls_gcm_context*>(s); }
-}  // namespace
+}
 
 AesGcm::AesGcm() { mbedtls_gcm_init(ctx(storage_)); }
 

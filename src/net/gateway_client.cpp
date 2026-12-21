@@ -16,7 +16,7 @@
 
 namespace {
 constexpr const char* TAG = "gw";
-}  // namespace
+}
 
 GatewayClient::GatewayClient(ITransport& t, SampleRing& ring, CommandHandler& cmds)
     : t_(t), ring_(ring), cmds_(cmds), parser_(rx_buf_, sizeof(rx_buf_)) {}
@@ -104,7 +104,7 @@ void GatewayClient::readFrames(uint32_t now_ms) {
     for (;;) {
         const size_t n = t_.readSome(chunk, sizeof(chunk));
         if (n == 0U) { return; }
-        const uint64_t mono_rx = clock_sync::monoUs();  // t2 as early as possible
+        const uint64_t mono_rx = clock_sync::monoUs();
         last_rx_ms_ = now_ms;
         size_t off = 0U;
         while (off < n) {
@@ -118,7 +118,6 @@ void GatewayClient::readFrames(uint32_t now_ms) {
                 disconnect("bad frame (or bigger than 600 B)");
                 return;
             } else {
-                // need more
             }
         }
     }
@@ -169,7 +168,7 @@ void GatewayClient::handleFrame(uint32_t now_ms, uint64_t mono_rx_us) {
             clock_sync::onPing(t1, mono_rx_us);
             const uint64_t t2 = clock_sync::nowUs() - (clock_sync::monoUs() - mono_rx_us);
             uint8_t frame[codec::kPongFrameLen];
-            const uint64_t t3 = clock_sync::nowUs();  // as late as possible
+            const uint64_t t3 = clock_sync::nowUs();
             (void)codec::buildPong(frame, t1, t2, t3);
             if (!t_.writeAll(frame, sizeof(frame))) { disconnect("PONG write"); return; }
             ++pings_;
@@ -222,8 +221,8 @@ void GatewayClient::onState(const uint8_t* p, size_t len, uint32_t now_ms) {
         state_ = State::kRegistered;
         backoff_ms_ = RECONNECT_BACKOFF_MIN_MS;
         last_err_[0] = '\0';
-        last_sent_ = last_acked_;                       // resend everything not ACKed
-        last_batch_ms_ = now_ms - batch_interval_ms_;   // first batch right away
+        last_sent_ = last_acked_;
+        last_batch_ms_ = now_ms - batch_interval_ms_;
         udp_live::resolve();
     }
 }
@@ -248,7 +247,6 @@ void GatewayClient::onCmd(const uint8_t* p, size_t len) {
         LOGI(TAG, "CMD id %lu repeated: answering from the dedup table", static_cast<unsigned long>(codec::getU32(p)));
         sendEvent(evt::cmdResult(clock_sync::nowUs(), ipc::g_last_seq.load(), codec::getU32(p), ok, reason));
     } else {
-        // duplicate still running: its result goes out when it is done
     }
 }
 

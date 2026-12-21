@@ -22,7 +22,6 @@ void pushSeq(SampleRing& r, uint32_t seq) {
 
 uint32_t seqOf(const uint8_t* p) { return codec::getU32(&p[8]); }
 
-// Collects the seqs returned by peekAfter, in order.
 size_t collect(const SampleRing& r, int64_t after, size_t max, uint32_t* out, uint32_t* last) {
     SampleRing::Span spans[SampleRing::kMaxSpans];
     size_t ns = 0;
@@ -34,7 +33,7 @@ size_t collect(const SampleRing& r, int64_t after, size_t max, uint32_t* out, ui
     TEST_ASSERT_EQUAL_UINT32(n, k);
     return n;
 }
-}  // namespace
+}
 
 void setUp() {}
 void tearDown() {}
@@ -69,7 +68,7 @@ void test_overflow_overwrites_oldest_and_wraps() {
 
 void test_ack_frees_and_gaps_are_fine() {
     SampleRing r(blocks, 3, kBlock);
-    const uint32_t seqs_in[] = {0, 1, 2, 5, 6, 9};  // gaps = dropped samples
+    const uint32_t seqs_in[] = {0, 1, 2, 5, 6, 9};
     for (uint32_t s : seqs_in) { pushSeq(r, s); }
     r.ack(5);
     TEST_ASSERT_EQUAL_UINT32(2, r.size());
@@ -82,7 +81,6 @@ void test_ack_frees_and_gaps_are_fine() {
 }
 
 void test_event_layout_matches_python() {
-    // EVENT_HEAD "<QIB" + CMD_RESULT args "<IBB" (wire_v2.py)
     const EventRecord e = evt::cmdResult(0x0102030405060708ULL, 9, 77, false, wire::kReasonBusy);
     TEST_ASSERT_EQUAL_UINT8(13 + 6, e.len);
     TEST_ASSERT_EQUAL_UINT64(0x0102030405060708ULL, codec::getU64(e.data));

@@ -83,7 +83,7 @@ void LoadCells::poll(uint32_t now_ms, LoadCellReading* out, uint8_t read_mask) {
         out->new_data[i] = false;
         if ((((ok_mask_ >> i) & 1U) != 0U) && (((read_mask >> i) & 1U) != 0U)) {
 #if PIVOT_SIM
-            raw_[i] = sim::loadRaw(i);   // 320 SPS: always a fresh conversion
+            raw_[i] = sim::loadRaw(i);
             last_ms_[i] = now_ms;
             out->new_data[i] = true;
 #else

@@ -72,8 +72,8 @@ The firmware comes in several builds, which PlatformIO calls environments:
 
 | Environment | Use it for |
 |---|---|
-| **`bench`** | **Bench testing.** Real drivers, one web page at `http://pivot.local` with actuator jog, sensor readings, graphs and load cell calibration. No control loop, no game server. Nothing moves unless you hold a button on the page. |
-| `release` | The full product: control loop, disturbances, telemetry to the realtime server, web page. |
+| **`bench`** | **Bench testing.** The release control core without the game server: one web page at `http://pivot.local` with actuator jog, homing, Follow load, sensor readings, graphs, load cell calibration and the session buttons. Nothing moves unless the page asks for it. |
+| `release` | The full product: the same control core and page, plus the game-server link (sessions, disturbances, telemetry). |
 | `debug` | `release` with more logging. |
 | `sim` | `release` with simulated sensors and actuators. **Never on real hardware.** |
 
@@ -185,14 +185,15 @@ load cell tare/scale, actuator identification, homing), see **[docs/bench_build.
 Wiring is in [docs/hardware_bringup.md](docs/hardware_bringup.md).
 
 > **Safety:** start with actuator power **off** and do the sensor checks first. When you power the
-> actuators, use speed 20–30 %. Actuators only move while you hold a button; **Esc** stops them.
+> actuators, use speed 20–30 %. Jogs and Follow load stop when you release / toggle off, leave the
+> tab or press **Esc**.
 
 ## 7. Reset the board for new Wi-Fi
 
 The board has no reset button for this. When you move it to a different network (a new hotspot,
 different password, another phone), clear the stored Wi-Fi so the app can find it again:
 
-### Three quick power cycles (any time)
+### Three quick power cycles (release build only)
 
 1. Unplug the board's power (USB or supply).
 2. Power it on, then **within 10 seconds** power it off again.
@@ -201,14 +202,17 @@ different password, another phone), clear the stored Wi-Fi so the app can find i
 4. Leave it on. It starts Bluetooth setup as `PIVOT_XXYYZZ`. Provision it again as in
    [section 5](#5-connect-the-board-to-wi-fi-bench).
 
-This needs real power cycles. Pressing the **EN/RST** button or resetting it through the serial
-monitor doesn't count. The serial log shows `3 quick power cycles: forgetting Wi-Fi` when it worked.
+This works only in the **release** (and debug / sim) build: the bench build skips it, because every
+flash or serial-monitor open is a power-on there. On a bench board, erase the flash or let it fall back
+to Bluetooth (below). Pressing the **EN/RST** button or resetting it through the serial monitor
+doesn't count. The serial log shows `3 quick power cycles: forgetting Wi-Fi` when it worked.
 
 ### The old network is gone
 
 If the board can't reach its saved network for **3 minutes**, it reopens Bluetooth setup by itself
 and keeps the old credentials. Give it 3 minutes after power-on, then scan in the app.
-If nobody provisions it within 5 minutes, it reboots and tries the old network again.
+It reboots into Bluetooth setup for that; if nobody provisions it within 5 minutes, it reboots
+normally and tries the old network again.
 
 ### Erase everything (last resort)
 
@@ -226,15 +230,16 @@ Only Wi-Fi is erased by the power-cycle reset. Server settings and calibration
    **device ID**, **device token** and the realtime **server address** (host or IP, no `http://`,
    no port), plus the UDP/TCP ports (default 9000/9001) from the server's device page.
    The server must be reachable from the board's Wi-Fi network.
-3. The web page with mode buttons, jog and bring-up tools is at `http://pivot.local`.
+3. The same page is at `http://pivot.local`, with a **Game server** panel (link state, TLS / plain
+   TCP switch). The session buttons there override the server (**Server** gives control back).
 
 Calibration saved from the bench page (**Save to board**) is read by the release build, so do the
 bench calibration first.
 
 Notes:
 - OTA updates are **turned off** for now (`huge_app.csv`). Update the board over USB.
-- In the release build, Bluetooth setup is also open for the first 5 minutes after boot while the
-  board is idle.
+- Bluetooth is off while the board has working Wi-Fi, and never on while it is calibrating or in a
+  session.
 
 ## 9. Troubleshooting
 

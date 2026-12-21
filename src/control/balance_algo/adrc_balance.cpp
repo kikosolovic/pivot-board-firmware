@@ -14,10 +14,10 @@ float clampAbs(float v, float lim) {
     if (v < -lim) { return -lim; }
     return v;
 }
-}  // namespace
+}
 
 AdrcBalanceAlgo::AdrcBalanceAlgo(const AdrcTuning& roll, const AdrcTuning& pitch, float ts_s) {
-    pivot_adrc_initialize();  // no-op today; keep it in case the model changes
+    pivot_adrc_initialize();
     initAxis(&roll_, roll, ts_s);
     initAxis(&pitch_, pitch, ts_s);
 }
@@ -39,7 +39,6 @@ float AdrcBalanceAlgo::stepAxis(Axis* ax, float setpoint, float measured) {
     pivot_adrc_U = ax->in;
     pivot_adrc_step();
     ax->state = pivot_adrc_DW;
-    // Normalise to [-1, 1] for the actuator layer.
     return (ax->in.Umax > 0.0F) ? (pivot_adrc_Y.u / ax->in.Umax) : 0.0F;
 }
 
@@ -55,10 +54,8 @@ BalanceOutputs AdrcBalanceAlgo::step(const BalanceInputs& in) {
     const Cop raw = computeCop(in.raw_loads_kg, HALF_SPAN_MM);
     float sp_roll_deg = 0.0F;
     float sp_pitch_deg = 0.0F;
-    // Tilt toward the CoP: +x (right) -> roll + (right side down); +y (front) ->
-    // pitch - (front down, since pitch + is front up).
     if (in.follow_cop) {
-        if (raw.valid) {   // nobody on: setpoint 0, back to level
+        if (raw.valid) {
             sp_roll_deg = clampAbs(PASSIVE_TILT_DEG_PER_MM * raw.x_mm, MAX_TILT_DEG);
             sp_pitch_deg = clampAbs(-PASSIVE_TILT_DEG_PER_MM * raw.y_mm, MAX_TILT_DEG);
         }

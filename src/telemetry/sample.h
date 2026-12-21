@@ -8,18 +8,15 @@
 
 using Sample = wire::Sample;
 
-// Value * scale -> int16, matching the Python encoder (wire_v2._i16):
-// round(v * scale) with round-half-to-even, clamped to int16. NaN -> 0.
+// round-half-to-even, clamped to int16, NaN -> 0: as the Python encoder (wire_v2._i16).
 inline int16_t toWireI16(float v, float scale) {
     if (isnan(v)) { return 0; }
     const float scaled = v * scale;
     if (scaled >= 32767.0F) { return 32767; }
     if (scaled <= -32768.0F) { return -32768; }
-    // nearbyintf uses the current rounding mode, which is round-to-nearest-even
-    // by default on both the ESP32 and the host.
     return static_cast<int16_t>(nearbyintf(scaled));
 }
-inline int16_t angleToWire(float deg) { return toWireI16(deg, 100.0F); }   // 0.01 deg
-inline int16_t mmToWire(float mm) { return toWireI16(mm, 10.0F); }        // 0.1 mm
+inline int16_t angleToWire(float deg) { return toWireI16(deg, 100.0F); }
+inline int16_t mmToWire(float mm) { return toWireI16(mm, 10.0F); }
 inline float angleFromWire(int16_t v) { return static_cast<float>(v) / 100.0F; }
 inline float mmFromWire(int16_t v) { return static_cast<float>(v) / 10.0F; }

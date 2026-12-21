@@ -16,19 +16,17 @@
 #include "storage/config_store.h"
 #include "util/log.h"
 
-// Keep the BT controller memory: without this override initArduino() releases
-// it at boot (nothing else in the sketch "uses" BT), and BLE could never start.
+// Without this override initArduino() releases the BT memory at boot and BLE never starts.
 extern "C" bool btInUse(void) { return true; }
 
 namespace ble_prov {
 namespace {
-
 constexpr const char* TAG = "ble";
 bool g_inited = false;
 bool g_active = false;
-bool g_bt_freed = false;      // FREE_BTDM ran on deinit: BLE needs a reboot now
-volatile bool g_provisioned = false;   // Wi-Fi credentials accepted this boot
-volatile uint32_t g_success_ms = 0U;    // millis() of that success
+bool g_bt_freed = false;
+volatile bool g_provisioned = false;
+volatile uint32_t g_success_ms = 0U;
 volatile bool g_ended = false;
 
 void onProvEvent(void*, network_prov_cb_event_t event, void*) {
@@ -46,8 +44,6 @@ void onProvEvent(void*, network_prov_cb_event_t event, void*) {
     }
 }
 
-// Response: {"ok":true} or {"ok":false,"err":"..."}. outbuf must be malloc'd
-// (protocomm frees it).
 esp_err_t respond(bool ok, const char* err, uint8_t** outbuf, ssize_t* outlen) {
     char tmp[64];
     const int n = ok ? snprintf(tmp, sizeof(tmp), "{\"ok\":true}")
@@ -77,24 +73,18 @@ esp_err_t onPivotConfig(uint32_t, const uint8_t* inbuf, ssize_t inlen, uint8_t**
     config_store::saveCredentials(device_id, token, host, udp, tcp);
     return respond(true, "", outbuf, outlen);
 }
-
-}  // namespace
+}
 
 bool start() {
     if (g_active) { return true; }
     if (g_bt_freed) { return false; }
-    // Provisioning only uses BLE: hand the Classic BT controller memory back to
-    // the heap before the controller is initialised.
     const esp_err_t rel = esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
     LOGI(TAG, "Classic BT memory %s", (rel == ESP_OK) ? "released" : "release failed");
-    // The manager clears the STA config on start and fails ("sta is connecting")
-    // while a connection attempt runs. Stop reconnects until provisioning ends.
+    // The manager fails ("sta is connecting") while a connection attempt runs: stop reconnects.
     WiFi.setAutoReconnect(false);
     (void)esp_wifi_disconnect();
     network_prov_mgr_config_t cfg{};
     cfg.scheme = network_prov_scheme_ble;
-    // FREE_BTDM: deinit hands all BT controller + host memory back to the heap
-    // (the outage buffer needs it). Reopening BLE then takes a reboot.
     cfg.scheme_event_handler = NETWORK_PROV_SCHEME_BLE_EVENT_HANDLER_FREE_BTDM;
     cfg.app_event_handler.event_cb = onProvEvent;
     cfg.app_event_handler.user_data = nullptr;
@@ -104,9 +94,8 @@ bool start() {
         return false;
     }
     g_inited = true;
-    // No auto-stop: by default the service stops as soon as Wi-Fi connects,
-    // before the app has read the final status, and the app reports a lost
-    // connection. tick() stops it BLE_PROV_LINGER_MS after success instead.
+    // No auto-stop: it would end before the app reads the result. tick() stops it
+    // BLE_PROV_LINGER_MS after success instead.
     (void)network_prov_mgr_disable_auto_stop(1000U);
     (void)network_prov_mgr_endpoint_create(BLE_PROV_ENDPOINT);
 
@@ -158,13 +147,12 @@ bool lingering() { return g_active && g_provisioned && ((millis() - g_success_ms
 
 void tick() {
     if (g_active && g_provisioned && !lingering()) {
-        stop();   // the app has had time to read the result
+        stop();
         return;
     }
     if (g_ended) {
         g_ended = false;
-        stop();   // finished on its own (Wi-Fi provisioned): release the manager
+        stop();
     }
 }
-
-}  // namespace ble_prov
+}

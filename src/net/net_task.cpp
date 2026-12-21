@@ -27,15 +27,12 @@
 
 namespace net_task {
 namespace {
-
 constexpr const char* TAG = "net";
 
 StaticTask_t g_tcb;
 StackType_t g_stack[NET_TASK_STACK];
 
-// Outage buffer (RING_BUFFER_SAMPLES), allocated once in allocBuffers() the first
-// time BLE provisioning is off: BLE and the buffer never share the heap (BT memory
-// is freed for good when provisioning stops). Never freed.
+// Outage ring, allocated once in allocBuffers() after BLE has freed its memory. Never freed.
 constexpr size_t kRingBlockSamples = RING_BUFFER_SAMPLES / RING_BUFFER_BLOCKS;
 uint8_t* g_ring_blocks[RING_BUFFER_BLOCKS] = {};
 alignas(SampleRing) uint8_t g_ring_mem[sizeof(SampleRing)];
@@ -46,17 +43,17 @@ CommandHandler g_cmds;
 ConnStateMachine g_conn;
 
 // Survives esp_restart() (not power loss): asks the next boot to open BLE.
-constexpr uint32_t kProvBootMagic = 0x50524F56U;  // "PROV"
+constexpr uint32_t kProvBootMagic = 0x50524F56U;
 RTC_NOINIT_ATTR uint32_t g_prov_boot_request;
 
 uint32_t g_boot_id = 0U;
-bool g_prov_boot = false;          // this boot is a reboot into provisioning
-bool g_had_creds_at_boot = false;  // read before provisioning clears the STA config
+bool g_prov_boot = false;
+bool g_had_creds_at_boot = false;
 bool g_boot_counter_cleared = false;
 bool g_forget_pending = false;
-bool g_secure = NET_SECURE_DEFAULT; // mode of the current / next connection
+bool g_secure = NET_SECURE_DEFAULT;
 bool g_sntp_started = false;
-uint32_t g_wifi_up_ms = 0U;         // 0 = Wi-Fi down
+uint32_t g_wifi_up_ms = 0U;
 uint32_t g_udp_last_count = 0U;
 uint32_t g_udp_pps = 0U;
 uint32_t g_udp_window_ms = 0U;
@@ -64,22 +61,21 @@ uint32_t g_ble_retry_at_ms = 0U;
 
 bool registered() { return (g_gw_ptr != nullptr) && g_gw_ptr->registered(); }
 
-bool timeValid() { return time(nullptr) > 1700000000; }   // after Nov 2023: SNTP has set it
+bool timeValid() { return time(nullptr) > 1700000000; }
 
 void drainEvents() {
     EventRecord e{};
     while (xQueueReceive(ipc::eventQueue(), &e, 0) == pdTRUE) {
         const bool is_result = (e.len >= (wire::kEventHeaderLen + 6U)) && (e.data[12] == wire::kEvtCmdResult);
         if (is_result) { g_cmds.recordResult(codec::getU32(&e.data[13]), e.data[17] != 0U, e.data[18]); }
-        if (g_gw_ptr != nullptr) { g_gw_ptr->sendEvent(e); }   // dropped unless registered (as the simulator)
+        if (g_gw_ptr != nullptr) { g_gw_ptr->sendEvent(e); }
     }
 }
 
 void drainSamples() {
     wire::Sample s{};
-    if ((g_ring_ptr == nullptr) || (ipc::sampleQueue() == nullptr)) { return; }   // provisioning: no queue yet
-    // The ring records while the server's STATE has stream_on (kept while offline, so
-    // a Wi-Fi drop loses nothing up to RING_BUFFER_SAMPLES); LIVE only while registered.
+    if ((g_ring_ptr == nullptr) || (ipc::sampleQueue() == nullptr)) { return; }
+    // Recorded while STATE has stream_on (kept while offline); LIVE only while registered.
     const bool streaming = ipc::g_stream_on.load();
     const bool send_udp = registered() && g_gw_ptr->streamOn() && wifi_mgr::up();
     static bool lost_unacked = false;
@@ -91,7 +87,6 @@ void drainSamples() {
         }
         if (lost_unacked) { s.flags = static_cast<uint16_t>(s.flags | wire::kFlagQueueDropped); }
         codec::packSample(s, packed);
-        // Overflow drops the oldest sample, which is always unacked: a real gap.
         lost_unacked = g_ring_ptr->push(packed);
         udp_live::add(packed, g_boot_id, send_udp, g_secure);
     }
@@ -105,7 +100,6 @@ void drainSamples() {
     esp_restart();
 }
 
-// Returns whether BLE is wanted this tick.
 bool updateBle(uint32_t now_ms, bool has_creds) {
     const PivotConfig cfg = config_store::get();
     // A provisioning boot clears the STA config, so has_creds reads false
@@ -130,8 +124,6 @@ bool updateBle(uint32_t now_ms, bool has_creds) {
 
     if (want && !ble_prov::active()) {
         if (!ble_prov::canStart() || (g_ring_ptr != nullptr)) {
-            // BT memory is gone or the buffer holds the heap: only a reboot frees it.
-            // In a provisioning boot, do not loop: the window reboot handles it.
             if (!g_prov_boot) { rebootIntoProvisioning(has_creds ? "Wi-Fi failing" : "no credentials"); }
         } else if (static_cast<int32_t>(now_ms - g_ble_retry_at_ms) >= 0) {
             if (!ble_prov::start()) {
@@ -153,7 +145,7 @@ void logHeap(const char* when) {
 }
 
 void allocBuffers() {
-    ble_prov::releaseMemory();   // no-op when provisioning already freed it
+    ble_prov::releaseMemory();
     ipc::allocSampleQueue();
     for (uint32_t i = 0U; i < RING_BUFFER_BLOCKS; ++i) {
         g_ring_blocks[i] = static_cast<uint8_t*>(
@@ -166,14 +158,11 @@ void allocBuffers() {
     LOGI(TAG, "ring buffer: %u samples (%u s)", static_cast<unsigned>(g_ring_ptr->capacity()),
          static_cast<unsigned>(g_ring_ptr->capacity() / SAMPLE_RATE_HZ));
     logHeap("after ring buffer");
-    // The web server's async TCP task needs heap BLE cannot spare: start it here too.
     bench_web::begin();
     wifi_mgr::advertiseHttp(80U);
     logHeap("after web server");
 }
 
-// SNTP once Wi-Fi is up: TLS checks certificate dates against the wall clock.
-// (Sample times come from the server's PING, not from this.)
 void updateSntp(bool wifi_up) {
     if (wifi_up && !g_sntp_started) {
         configTime(0, 0, SNTP_SERVER_1, SNTP_SERVER_2);
@@ -246,14 +235,13 @@ void taskMain(void*) {
 
         const bool has_creds = wifi_mgr::hasCredentials() && config_store::get().hasServerCredentials();
         const bool want_ble = updateBle(now, has_creds);
-        if ((g_ring_ptr == nullptr) && !want_ble && !ble_prov::active()) { allocBuffers(); }  // after any linger
+        if ((g_ring_ptr == nullptr) && !want_ble && !ble_prov::active()) { allocBuffers(); }
 
         const bool wifi_up = wifi_mgr::up();
         if (wifi_up && (g_wifi_up_ms == 0U)) { g_wifi_up_ms = now; }
         if (!wifi_up) { g_wifi_up_ms = 0U; }
         updateSntp(wifi_up);
 
-        // Secure / plain switched on the page: reconnect in the new mode.
         const bool want_secure = config_store::get().net_secure;
         if (want_secure != g_secure) {
             g_secure = want_secure;
@@ -261,7 +249,6 @@ void taskMain(void*) {
             if (g_gw_ptr != nullptr) { g_gw_ptr->disconnect(g_secure ? "switching to TLS" : "switching to plain TCP"); }
             LOGI(TAG, "server connection: %s", g_secure ? "secure (TLS + AES-GCM LIVE)" : "plain (TCP + HMAC LIVE)");
         }
-        // TLS needs the wall clock (certificate dates): wait for SNTP, at most SNTP_WAIT_MS.
         const bool clock_ok = !g_secure || timeValid() || ((g_wifi_up_ms != 0U) && ((now - g_wifi_up_ms) > SNTP_WAIT_MS));
 
         drainEvents();
@@ -285,8 +272,7 @@ void taskMain(void*) {
         }
     }
 }
-
-}  // namespace
+}
 
 void start(uint32_t boot_id, bool forget_wifi) {
     g_boot_id = boot_id;
@@ -297,5 +283,4 @@ void start(uint32_t boot_id, bool forget_wifi) {
     (void)xTaskCreateStaticPinnedToCore(taskMain, "net", NET_TASK_STACK, nullptr, NET_TASK_PRIO, g_stack, &g_tcb,
                                         CORE_NET);
 }
-
-}  // namespace net_task
+}

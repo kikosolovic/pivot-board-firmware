@@ -6,8 +6,8 @@
 
 void Disturbance::timing(int level, float* ramp_s, float* hold_s) {
     const int lvl = (level < 1) ? 1 : ((level > 5) ? 5 : level);
-    *ramp_s = 1.0F - (0.125F * static_cast<float>(lvl - 1));   // 1.0 .. 0.5 s
-    *hold_s = 5.5F - *ramp_s;   // mean hold; step() draws ramp + hold in 3..8 s
+    *ramp_s = 1.0F - (0.125F * static_cast<float>(lvl - 1));
+    *hold_s = 5.5F - *ramp_s;
 }
 
 void Disturbance::reset() {
@@ -38,7 +38,6 @@ bool Disturbance::nonZero() const {
 void Disturbance::step(float dt_s, bool active, int level, IRng& rng) {
     t_ += dt_s;
     if (!active) {
-        // Ease back to zero, reusing the current ramp length.
         const bool any = (to_[0] != 0.0F) || (to_[1] != 0.0F) || (to_[2] != 0.0F) || (to_[3] != 0.0F);
         if (any) {
             const float zero[4] = {0.0F, 0.0F, 0.0F, 0.0F};
@@ -52,14 +51,14 @@ void Disturbance::step(float dt_s, bool active, int level, IRng& rng) {
         float hold = 0.0F;
         timing(lvl, &ramp, &hold);
         int cell = static_cast<int>(rng.range(0U, 3U));
-        if (last_cell_ >= 0) {   // another cell than the last one
+        if (last_cell_ >= 0) {
             cell = static_cast<int>(rng.range(0U, 2U));
             if (cell >= last_cell_) { ++cell; }
         }
         last_cell_ = cell;
         float target[4] = {0.0F, 0.0F, 0.0F, 0.0F};
         target[cell] = limit * rng.uniform(0.5F, 1.0F);
-        start(target, ramp, rng.uniform(3.0F, 8.0F) - ramp);   // ramp + hold = 3..8 s
+        start(target, ramp, rng.uniform(3.0F, 8.0F) - ramp);
         ++id_;
     }
     float k = (ramp_ > 0.0F) ? fminf(1.0F, t_ / ramp_) : 1.0F;
@@ -68,7 +67,7 @@ void Disturbance::step(float dt_s, bool active, int level, IRng& rng) {
 }
 
 void Disturbance::vector(float half_span_mm, float* x_mm, float* y_mm) const {
-    const float* o = offsets_;   // FL, FR, BL, BR
+    const float* o = offsets_;
     *x_mm = half_span_mm * ((o[1] + o[3]) - (o[0] + o[2]));
     *y_mm = half_span_mm * ((o[0] + o[1]) - (o[2] + o[3]));
 }

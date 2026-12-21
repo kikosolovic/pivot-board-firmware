@@ -1,12 +1,6 @@
-// IBalanceAlgo over the generated ADRC (lib/control/pivot_adrc_ert_rtw).
-//
-// The generated ADRC is a singleton (state in the global pivot_adrc_DW), so each
-// axis keeps a private copy of state + tuning and swaps it in around each step,
-// exactly as lib/control/main_loop_example.c does.
-//
-// Setpoint (OPEN, placeholder): tilt = BALANCE_TILT_DEG_PER_MM * (CoP of the
-// disturbed loads - CoP of the raw loads), clamped to +/-MAX_TILT_DEG. So with
-// no disruption the platform holds level; disruption offsets tilt it.
+// IBalanceAlgo over the generated ADRC. The generated code is a singleton (pivot_adrc_DW), so
+// each axis swaps its own state in around each step, as lib/control/main_loop_example.c does.
+// The control core always passes the setpoint (sp_override); it is clamped to +/-MAX_TILT_DEG.
 #pragma once
 
 #include "control/balance_algo/balance_algo.h"

@@ -10,7 +10,7 @@ namespace {
 portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
 int64_t g_offset_us = 0;
 bool g_synced = false;
-}  // namespace
+}
 
 uint64_t monoUs() { return static_cast<uint64_t>(esp_timer_get_time()); }
 
@@ -39,5 +39,4 @@ void onPing(uint64_t t1, uint64_t mono_at_receive_us) {
     portEXIT_CRITICAL(&g_mux);
     if (first) { LOGI("clock", "epoch set from first PING"); }
 }
-
-}  // namespace clock_sync
+}

@@ -13,7 +13,6 @@ float clamp1(float v) {
     return v;
 }
 
-// Axis <-> physical channel mapping (build_config.h).
 constexpr uint8_t kRollCh = static_cast<uint8_t>(ACT_ROLL_CHANNEL - 1U);
 static_assert((ACT_ROLL_CHANNEL == 1U) || (ACT_ROLL_CHANNEL == 2U), "ACT_ROLL_CHANNEL must be 1 or 2");
 static_assert(((ACT_ROLL_DIR == 1) || (ACT_ROLL_DIR == -1)) && ((ACT_PITCH_DIR == 1) || (ACT_PITCH_DIR == -1)),
@@ -21,16 +20,13 @@ static_assert(((ACT_ROLL_DIR == 1) || (ACT_ROLL_DIR == -1)) && ((ACT_PITCH_DIR =
 uint8_t channelOf(Axis a) { return (a == Axis::kRoll) ? kRollCh : static_cast<uint8_t>(1U - kRollCh); }
 int dirOf(Axis a) { return (a == Axis::kRoll) ? ACT_ROLL_DIR : ACT_PITCH_DIR; }
 [[maybe_unused]] Axis axisOf(uint8_t ch) { return (ch == kRollCh) ? Axis::kRoll : Axis::kPitch; }
-}  // namespace
+}
 
 #if PIVOT_SIM
-// ============================================================== simulator
 #include "sim/sim_world.h"
 
 namespace {
-// Platform model's actuators (src/sim): commands move the simulated tilt. The
-// simulator works by axis; channels are mapped with the same constants as the
-// real driver, so the jog page behaves the same way.
+// Simulated actuators (src/sim), mapped with the same constants as the real driver.
 class SimActuators final : public IActuators {
 public:
     bool begin() override { return true; }
@@ -60,7 +56,7 @@ public:
 private:
     float cmd_[2] = {0.0F, 0.0F};
 };
-}  // namespace
+}
 
 IActuators& boardActuators() {
     static SimActuators act;
@@ -69,8 +65,7 @@ IActuators& boardActuators() {
 
 #else
 // ============================================================== H-bridge driver
-// DFR0601 (default, KiCad wiring) or IBT-2 (old bench wiring), chosen by ACT_DRIVER.
-// Everything except the pin output stage (initOutputs / setVolts) is shared.
+// DFR0601 (default) or IBT-2, chosen by ACT_DRIVER; only the pin output stage differs.
 #include <atomic>
 #include <driver/gpio.h>
 #include <driver/pulse_cnt.h>
@@ -82,13 +77,12 @@ IActuators& boardActuators() {
 namespace {
 constexpr const char* TAG = "act";
 constexpr uint32_t kPwmMax = (1U << ACT_PWM_BITS) - 1U;
-constexpr uint32_t kHomeRestartMs = 200U;    // home() not called for this long -> next call starts over
-constexpr uint32_t kHomeMinDriveMs = 1000U;  // drive at least this long before calling it the end stop
+constexpr uint32_t kHomeRestartMs = 200U;
+constexpr uint32_t kHomeMinDriveMs = 1000U;
 constexpr uint32_t kWatchdogPeriodUs = 20000U;
 constexpr float kMinCmd = 0.002F;            // below this |u| the output is off (no chatter around 0)
 
 #if ACT_DRIVER == ACT_DRIVER_DFR0601
-// pwm = speed, a = INA, b = INB
 struct ChannelPins {
     int8_t pwm, a, b, enc_a, enc_b;
 };
@@ -98,7 +92,6 @@ constexpr ChannelPins kPins[2] = {
 };
 constexpr const char* kDriverName = "DFR0601";
 #else
-// pwm = EN (on/off), a = RPWM, b = LPWM
 struct ChannelPins {
     int8_t pwm, a, b, enc_a, enc_b;
 };
@@ -108,7 +101,6 @@ constexpr ChannelPins kPins[2] = {
 };
 constexpr const char* kDriverName = "IBT-2";
 #endif
-// "-" needs the B pin. DFR0601 with INB tied to GND (-1): one direction only.
 constexpr bool canReverse(uint8_t ch) { return kPins[ch].b >= 0; }
 
 class HBridgeActuators final : public IActuators {
@@ -177,7 +169,7 @@ public:
     void zeroHere() override {
         for (uint8_t ch = 0U; ch < 2U; ++ch) { offset_[ch] = rawCounts(ch); }
         homed_ = true;
-        limits_set_ = false;   // limits are relative to the old zero
+        limits_set_ = false;
         LOGI(TAG, "centre set by hand: counts zeroed");
     }
     void setLimits(const int32_t min[2], const int32_t max[2]) override {
@@ -191,8 +183,7 @@ public:
     }
     void clearLimits() override { limits_set_ = false; }
 
-    // Homing, both actuators in parallel: drive to the "-" end stop (no counts for
-    // ACT_HOME_STILL_MS), then forward half a stroke; that position becomes count 0.
+    // End-stop homing (not used by the control core): to the "-" end stop, then half a stroke = 0.
     bool home() override {
         const uint32_t now = millis();
         touch();
@@ -212,7 +203,7 @@ public:
         }
         last_home_call_ms_ = now;
         if (!canReverse(0U) || !canReverse(1U)) {
-            fault_ = kActNoReverse;   // homing starts by driving "-"
+            fault_ = kActNoReverse;
             home_running_ = false;
             return false;
         }
@@ -238,7 +229,6 @@ public:
             }
             switch (phase_[ch]) {
                 case Phase::kToStop:
-                    // Driving "-" must count down. Counting up = ACT_ENC_SIGN (or the motor wires) wrong.
                     if ((raw - start_raw_[ch]) > kHomeWrongWayCounts) {
                         homeEncoderFault(ch, "counts UP while driving \"-\": flip ACT_ENC_SIGN or the motor wires");
                         return false;
@@ -308,11 +298,9 @@ private:
         const ChannelPins& p = kPins[ch];
         bool ok = initOutputs(p);
 
-        // Hall pull-ups: internal where the pin has one (34/35 have none: external required).
         if (p.enc_a < 34) { gpio_pullup_en(static_cast<gpio_num_t>(p.enc_a)); }
         if (p.enc_b < 34) { gpio_pullup_en(static_cast<gpio_num_t>(p.enc_b)); }
 
-        // x4 quadrature decoding, accumulating past the 16-bit hardware counter.
         pcnt_unit_config_t ucfg{};
         ucfg.low_limit = -32768;
         ucfg.high_limit = 32767;
@@ -355,8 +343,7 @@ private:
     bool homingActive() const { return home_running_ && ((millis() - last_home_call_ms_) <= kHomeRestartMs); }
     void touch() { last_touch_ms_.store(millis()); }
 
-    // Normalised command -> volts, with deadband, soft limits, reversal dead time
-    // and stall detection. + = RPWM.
+    // Normalised command -> volts, with deadband, limits, reversal dead time and stall detection.
     void drive(uint8_t ch, float cmd) {
         const uint32_t now = millis();
         float v = 0.0F;
@@ -364,13 +351,12 @@ private:
             v = copysignf(ACT_DEADBAND_V + (fabsf(cmd) * (ACT_VOLT_CAP - ACT_DEADBAND_V)), cmd);
         }
         if (fault_ != kActOk) { v = 0.0F; }
-        if (homed_) {   // soft limits only mean something once the centre is known
+        if (homed_) {
             const int32_t c = counts(ch);
             const int32_t hi = limits_set_ ? lim_max_[ch] : ACT_SOFT_LIMIT_COUNTS;
             const int32_t lo = limits_set_ ? lim_min_[ch] : -ACT_SOFT_LIMIT_COUNTS;
             if (((v > 0.0F) && (c >= hi)) || ((v < 0.0F) && (c <= lo))) { v = 0.0F; }
         }
-        // Reversal: stop and coast ACT_REVERSE_DEAD_MS before driving the other way.
         int8_t sgn = (v > 0.0F) ? 1 : ((v < 0.0F) ? -1 : 0);
         if ((sgn != 0) && (sgn == -last_moving_dir_[ch]) &&
             ((dir_[ch] != 0) || ((now - stop_ms_[ch]) < ACT_REVERSE_DEAD_MS))) {
@@ -384,7 +370,6 @@ private:
         if ((sgn == 0) && (dir_[ch] != 0)) { stop_ms_[ch] = now; }
         dir_[ch] = sgn;
         if (sgn != 0) { last_moving_dir_[ch] = sgn; }
-        // Stall: driven hard but the encoder does not move.
         const int32_t raw = rawCounts(ch);
         if (!stall_check_ || (raw != last_raw_[ch]) || (fabsf(v) < ACT_STALL_V)) {
             last_raw_[ch] = raw;
@@ -404,7 +389,6 @@ private:
     }
 
 #if ACT_DRIVER == ACT_DRIVER_DFR0601
-    // Direction pins low (brake) and PWM 0 until the first command.
     static bool initOutputs(const ChannelPins& p) {
         pinMode(p.a, OUTPUT);
         digitalWrite(p.a, LOW);
@@ -417,11 +401,9 @@ private:
         return ok;
     }
 
-    // DFR0601: + -> INA 1, INB 0; - -> INA 0, INB 1; PWM = duty. 0 -> PWM 0 and both
-    // low (brake; the actuator is self-locking anyway).
     void setVolts(uint8_t ch, float v_cmd) {
         const ChannelPins& p = kPins[ch];
-        const float v = static_cast<float>(ACT_MOTOR_SIGN[ch]) * v_cmd;   // pin polarity
+        const float v = static_cast<float>(ACT_MOTOR_SIGN[ch]) * v_cmd;
         const uint32_t duty = dutyOf(v);
         if ((v == 0.0F) || (duty == 0U) || ((v < 0.0F) && (p.b < 0))) {
             ledcWrite(p.pwm, 0U);
@@ -443,18 +425,16 @@ private:
 #else
     static bool initOutputs(const ChannelPins& p) {
         pinMode(p.pwm, OUTPUT);
-        digitalWrite(p.pwm, LOW);   // EN low: coast until the first command
+        digitalWrite(p.pwm, LOW);
         const bool ok = ledcAttach(p.a, ACT_PWM_HZ, ACT_PWM_BITS) && ledcAttach(p.b, ACT_PWM_HZ, ACT_PWM_BITS);
         ledcWrite(p.a, 0U);
         ledcWrite(p.b, 0U);
         return ok;
     }
 
-    // IBT-2: + -> RPWM = duty, LPWM = 0; - -> the other way; 0 -> EN low (coast:
-    // both half-bridges off; the actuator is self-locking).
     void setVolts(uint8_t ch, float v_cmd) {
         const ChannelPins& p = kPins[ch];
-        const float v = static_cast<float>(ACT_MOTOR_SIGN[ch]) * v_cmd;   // pin polarity
+        const float v = static_cast<float>(ACT_MOTOR_SIGN[ch]) * v_cmd;
         const uint32_t duty = dutyOf(v);
         if ((v == 0.0F) || (duty == 0U)) {
             digitalWrite(p.pwm, LOW);
@@ -479,9 +459,9 @@ private:
     pcnt_unit_handle_t unit_[2] = {nullptr, nullptr};
     int32_t offset_[2] = {0, 0};
     float volts_[2] = {0.0F, 0.0F};
-    int8_t dir_[2] = {0, 0};               // direction being driven now (0 = off)
-    int8_t last_moving_dir_[2] = {0, 0};   // last non-zero direction
-    uint32_t stop_ms_[2] = {0U, 0U};       // when the output last went to 0
+    int8_t dir_[2] = {0, 0};
+    int8_t last_moving_dir_[2] = {0, 0};
+    uint32_t stop_ms_[2] = {0U, 0U};
     int32_t last_raw_[2] = {0, 0};
     uint32_t moved_ms_[2] = {0U, 0U};
     uint8_t fault_ = kActOk;
@@ -490,7 +470,6 @@ private:
     int32_t lim_min_[2] = {0, 0};
     int32_t lim_max_[2] = {0, 0};
     std::atomic<uint32_t> last_touch_ms_{0U};
-    // Homing
     bool homed_ = false;
     bool home_running_ = false;
     uint32_t home_start_ms_ = 0U;
@@ -500,7 +479,7 @@ private:
     int32_t end_[2] = {0, 0};
     int32_t start_raw_[2] = {0, 0};
 };
-}  // namespace
+}
 
 IActuators& boardActuators() {
     static HBridgeActuators act;
@@ -508,13 +487,12 @@ IActuators& boardActuators() {
 }
 #endif
 
-// ============================================================== output stage
 void ActuatorOutput::apply(bool enabled, float u_roll, float u_pitch, float dt_s) {
     const float target[2] = {enabled ? clamp1(u_roll) : 0.0F, enabled ? clamp1(u_pitch) : 0.0F};
     const float max_step = ACTUATOR_MAX_SLEW_PER_S * dt_s;
     for (int i = 0; i < 2; ++i) {
         if (!enabled) {
-            cur_[i] = 0.0F;  // disabling is never rate limited
+            cur_[i] = 0.0F;
         } else {
             const float d = target[i] - cur_[i];
             cur_[i] += (fabsf(d) <= max_step) ? d : ((d > 0.0F) ? max_step : -max_step);

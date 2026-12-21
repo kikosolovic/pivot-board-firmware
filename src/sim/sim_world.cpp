@@ -9,37 +9,34 @@
 
 namespace sim {
 namespace {
-
 constexpr float kPi = 3.14159265358979F;
 constexpr float kRadPerDeg = kPi / 180.0F;
 constexpr float kGravity = 9.81F;
 
-// Model constants (plausible placeholders, not measured).
-constexpr float kMotorTauS = 0.05F;         // actuator speed lag
-constexpr float kTravelDeg = 5.0F;          // mechanical end stops
-constexpr float kCountsPerDeg = 1000.0F;    // encoder resolution
-constexpr float kCopPerDegMm = 8.0F;        // person's CoP moves downhill this much per degree
-constexpr float kMagNed[3] = {17.0F, 0.0F, 46.0F};      // uT, central Denmark
-constexpr float kGyroBias[3] = {0.004F, -0.003F, 0.002F};  // rad/s, the AHRS should learn it
-constexpr float kAccelNoise = 0.03F;        // m/s^2 (1 sigma)
-constexpr float kGyroNoise = 0.003F;        // rad/s
-constexpr float kMagNoise = 0.3F;           // uT
+constexpr float kMotorTauS = 0.05F;
+constexpr float kTravelDeg = 5.0F;
+constexpr float kCountsPerDeg = 1000.0F;
+constexpr float kCopPerDegMm = 8.0F;
+constexpr float kMagNed[3] = {17.0F, 0.0F, 46.0F};
+constexpr float kGyroBias[3] = {0.004F, -0.003F, 0.002F};
+constexpr float kAccelNoise = 0.03F;
+constexpr float kGyroNoise = 0.003F;
+constexpr float kMagNoise = 0.3F;
 constexpr float kCellNoiseCounts = 15.0F;
-constexpr int32_t kCellOffset[4] = {12000, -8000, 5000, 21000};  // raw counts at zero load
+constexpr int32_t kCellOffset[4] = {12000, -8000, 5000, 21000};
 
 portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
-Params g_params = {false, 75.0F, 0.0F, 0.0F, true, false, 10.0F, 0U};  // 10 deg/s at full command
+Params g_params = {false, 75.0F, 0.0F, 0.0F, true, false, 10.0F, 0U};
 
-// Model state (control task only).
-float g_roll = 0.0F;          // rad
+float g_roll = 0.0F;
 float g_pitch = 0.0F;
-float g_rate[2] = {0.0F, 0.0F};   // rad/s, roll / pitch
+float g_rate[2] = {0.0F, 0.0F};
 float g_cmd[2] = {0.0F, 0.0F};
-uint8_t g_home_ticks = 0U;    // > 0 while home() keeps being called
+uint8_t g_home_ticks = 0U;
 float g_t = 0.0F;
 float g_loads[4] = {0.0F, 0.0F, 0.0F, 0.0F};
 float g_cop[2] = {0.0F, 0.0F};
-Truth g_truth = {};           // copy for the web side, under g_mux
+Truth g_truth = {};
 
 uint32_t g_rng = 0x9E3779B9U;
 float uniform01() {
@@ -48,7 +45,6 @@ float uniform01() {
     g_rng ^= g_rng << 5;
     return (static_cast<float>(g_rng >> 8) + 0.5F) * (1.0F / 16777216.0F);
 }
-// Box-Muller, one value per call (cheap enough at 200 Hz).
 float gauss(float sigma) {
     const float u1 = uniform01();
     const float u2 = uniform01();
@@ -57,13 +53,12 @@ float gauss(float sigma) {
 
 float clampf(float v, float lo, float hi) { return (v < lo) ? lo : ((v > hi) ? hi : v); }
 
-// NED vector -> body frame for roll phi, pitch theta, yaw 0 (ZYX Euler).
 void nedToBody(const float v[3], float phi, float theta, float out[3]) {
     const float cp = cosf(phi), sp = sinf(phi), ct = cosf(theta), st = sinf(theta);
-    const float x1 = (ct * v[0]) - (st * v[2]);   // R2(theta)
+    const float x1 = (ct * v[0]) - (st * v[2]);
     const float z1 = (st * v[0]) + (ct * v[2]);
     out[0] = x1;
-    out[1] = (cp * v[1]) + (sp * z1);             // R1(phi)
+    out[1] = (cp * v[1]) + (sp * z1);
     out[2] = (-sp * v[1]) + (cp * z1);
 }
 
@@ -87,18 +82,14 @@ void updatePerson(const Params& p) {
     const float a = g_cop[0] / HALF_SPAN_MM;
     const float b = g_cop[1] / HALF_SPAN_MM;
     if ((p.feet & 0x0FU) == 0U) {
-        // Free CoP: bilinear split, inverts computeCop() exactly.
         const float m = p.mass_kg * 0.25F;
-        g_loads[0] = m * (1.0F - a) * (1.0F + b);   // FL
-        g_loads[1] = m * (1.0F + a) * (1.0F + b);   // FR
-        g_loads[2] = m * (1.0F - a) * (1.0F - b);   // BL
-        g_loads[3] = m * (1.0F + a) * (1.0F - b);   // BR
+        g_loads[0] = m * (1.0F - a) * (1.0F + b);
+        g_loads[1] = m * (1.0F + a) * (1.0F + b);
+        g_loads[2] = m * (1.0F - a) * (1.0F - b);
+        g_loads[3] = m * (1.0F + a) * (1.0F - b);
         return;
     }
-    // Feet on chosen scales: the weight is shared by those scales only. Lean,
-    // sway and the downhill shift move weight between them (one foot carries
-    // everything whatever the shift).
-    constexpr float kSx[4] = {-1.0F, 1.0F, -1.0F, 1.0F};   // FL FR BL BR corner signs
+    constexpr float kSx[4] = {-1.0F, 1.0F, -1.0F, 1.0F};
     constexpr float kSy[4] = {1.0F, 1.0F, -1.0F, -1.0F};
     float w[4];
     float sum = 0.0F;
@@ -110,8 +101,7 @@ void updatePerson(const Params& p) {
     g_cop[0] = HALF_SPAN_MM * ((g_loads[1] + g_loads[3]) - (g_loads[0] + g_loads[2])) / p.mass_kg;
     g_cop[1] = HALF_SPAN_MM * ((g_loads[0] + g_loads[1]) - (g_loads[2] + g_loads[3])) / p.mass_kg;
 }
-
-}  // namespace
+}
 
 void begin() { g_rng ^= static_cast<uint32_t>(micros()); }
 
@@ -126,12 +116,11 @@ void step(float dt_s) {
     const bool homing = g_home_ticks > 0U;
     if (homing) { --g_home_ticks; }
     for (int i = 0; i < 2; ++i) {
-        // Homing: drive to zero, slowing down over the last half degree.
         const float cmd = homing ? clampf(-(*angle[i] / kRadPerDeg) / 0.5F, -1.0F, 1.0F) : g_cmd[i];
         const float target = cmd * p.act_rate_dps * kRadPerDeg;
         g_rate[i] += (target - g_rate[i]) * (dt_s / kMotorTauS);
         *angle[i] += g_rate[i] * dt_s;
-        if (fabsf(*angle[i]) >= travel) {           // end stop
+        if (fabsf(*angle[i]) >= travel) {
             *angle[i] = (*angle[i] > 0.0F) ? travel : -travel;
             g_rate[i] = 0.0F;
         }
@@ -169,11 +158,10 @@ int32_t encoderCounts(uint8_t axis) {
 }
 
 void readImu(ImuReading* out) {
-    const float g_ned[3] = {0.0F, 0.0F, kGravity};   // same sign convention as StubImu: level -> +z
+    const float g_ned[3] = {0.0F, 0.0F, kGravity};
     float acc[3], mag[3];
     nedToBody(g_ned, g_roll, g_pitch, acc);
     nedToBody(kMagNed, g_roll, g_pitch, mag);
-    // Euler rates -> body rates (yaw rate 0).
     const float body[3] = {g_rate[0], cosf(g_roll) * g_rate[1], -sinf(g_roll) * g_rate[1]};
     for (int i = 0; i < 3; ++i) {
         out->accel[i] = acc[i] + gauss(kAccelNoise);
@@ -221,7 +209,6 @@ Truth truth() {
     portEXIT_CRITICAL(&g_mux);
     return t;
 }
+}
 
-}  // namespace sim
-
-#endif  // PIVOT_SIM
+#endif

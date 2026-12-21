@@ -84,8 +84,8 @@ sequenceDiagram
 
 - Reconnect backoff 0.5 s doubling to 5 s; 15 s without any server byte = dead link.
 - After (re)registering the board resends every unACKed sample of this boot.
-- The ring (2000 samples, 20 s) records only while STATE has stream_on, and keeps recording
-  during an outage; when it overflows the next sample carries `QUEUE_DROPPED`.
+- The ring (1000 samples, 10 s) records only while STATE has stream_on (otherwise samples are
+  discarded), and keeps recording during an outage; when it overflows the next sample carries `QUEUE_DROPPED`.
 - `t_us` is the server's clock from the first PING; before that samples carry `CLOCK_UNSYNCED`.
 - A repeated cmd_id (last 64 kept) is not run again; its CMD_RESULT is sent again.
 
@@ -95,11 +95,15 @@ BOOT → SELF_TEST → IDLE (or FAULT `SELF_TEST_FAILED` if the IMU and all four
 up within 8 s). Then: FAULT while a fault is latched, CALIBRATING while homing runs, ACTIVE / PASSIVE
 while STATE has stream_on (by mode), IDLE otherwise.
 
-- **CALIBRATE** = the bench homing (settle, tare + IMU level + zero encoders, max-tilt sweeps at
-  `HOMING_MAX_TILT_DEG`). BUSY if homing already runs, INVALID_STATE if faulted or no IMU. On the
-  end: CALIBRATION_RESULT (ok + level offsets); a good one is saved to NVS.
+- **CALIBRATE** = the custom homing at 60 % speed: settle, tare the load cells, zero the encoders
+  (the IMU level is not changed), then tilt to `HOMING_CUSTOM_DEG` (4 / 2 / 4 / 3.5°) and record
+  the limits. BUSY if homing already runs; INVALID_STATE before the self-test ends, while faulted,
+  or when homing cannot start (no IMU data, actuator fault). At the end: CALIBRATION_RESULT (ok +
+  the stored IMU level offsets); a good one saves tare and scale to NVS.
 - **CLEAR_FAULT**: clears the E-stop latch and actuator faults; INVALID_STATE if the cause is
   still there.
-- PASSIVE: the platform follows the person's CoP (Follow load). ACTIVE: it tilts by the
-  disturbance vector, `BALANCE_TILT_DEG_PER_MM`, capped by the homed max tilt. Both need homed.
+- PASSIVE: the platform tilts toward the person's CoP (Follow load), and needs valid load cells.
+  ACTIVE: the same, on the loads with the disturbance added (offset × body weight per cell), so
+  the person has to lean against it. Both need homed; the speed cap depends on the level
+  (`SESSION_UMAX_BY_LEVEL`).
 - The web page's jog / Follow / Home always take priority over the session.

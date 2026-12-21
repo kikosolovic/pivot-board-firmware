@@ -1,199 +1,181 @@
-# Control loop (`src/control/control_task.cpp`)
+# Control loop (`src/bench/bench_io.cpp`)
 
-> **Out of date in parts:** this page describes the v1 release (200 Hz `control_task`, wire v1, old pages). The current release is described in [release_v2.md](release_v2.md) and [protocol.md](protocol.md).
+The same control core runs in `env:release` and `env:bench`. Everything is at one rate,
+**100 Hz** (`BENCH_RATE_HZ`, 10 ms). `CONTROL_RATE_HZ` (200) and `AHRS_SETTLE_TICKS` in
+`build_config.h` are leftovers. They're only used in a `static_assert`.
 
-## Rates
-
-The control task runs at **200 Hz**. That is the rate the generated AHRS (`pivot_ahrs`, with
-`pSensorPeriod = 0.005 s`) has to be stepped at. Everything the spec ties to "100 Hz" runs on every
-`CONTROL_TICKS_PER_SAMPLE` = 2nd tick, so telemetry is 100 Hz. `FIRMWARE_NOTES.md` #1 explains this
-CONFLICT. A `static_assert` in `build_config.h` and `attitude_estimator.cpp` stops anyone changing
-the rate without regenerating the AHRS.
+## Two tasks on core 1
 
 ```mermaid
 flowchart LR
-    subgraph T0["tick n (even) · t = 0 ms"]
-        direction TB
-        a1["IMU + AHRS"] --> a2["commands → op SM"] --> a3["safety"] --> a4["balance + actuators"] --> a5["sampleTick:<br/>load cells, disruption,<br/>calibration, sample, snapshot"]
+    subgraph S["bench_i2c (prio 19), every 10 ms"]
+        S1["IMU read<br/>(BNO08x accel + gyro)"] --> S2["4 load cells<br/>(320 SPS: new value each pass)"] --> S3["publish SensorFrame"]
     end
-    subgraph T1["tick n+1 (odd) · t = 5 ms"]
-        direction TB
-        b1["IMU + AHRS"] --> b2["commands → op SM"] --> b3["safety"] --> b4["balance + actuators"]
+    subgraph C["bench_io (prio 20), every 10 ms"]
+        C1["newest SensorFrame"] --> C2["AHRS step"] --> C3["session:<br/>self-test, safety, op state"] --> C4["homing / jog / Follow /<br/>session → ADRC"] --> C5["actuator writes"] --> C6["28 B telemetry sample"] --> C7["page status"]
     end
-    T0 --> T1 --> N["tick n+2 · t = 10 ms<br/>(next sample)"]
+    S3 --> C1
 ```
 
-## Boot and self-test
+- **Sensor task** (`sensorTask`): the only user of the I²C bus. The IMU read stops once a new
+  accel *and* gyro report are in. It drains the whole queue only when it was called late. A load
+  cell that stops converting for 1 s is re-initialised on its own, one cell at a time, each at most every 2 s. The IMU is
+  re-initialised after 1 s without data. Automatic re-init only happens while nothing moves
+  (`g_allow_autoinit`).
+- **Control task** (`taskMain`): never touches I²C. A late tick re-anchors the schedule and counts
+  as an overrun (10 in a row = `LOOP_OVERRUN` fault).
 
-```mermaid
-sequenceDiagram
-    participant M as main.cpp (setup)
-    participant CT as control_task::start
-    participant T as control task (core 1)
-    M->>CT: start()
-    CT->>CT: Wire.begin, estop::begin, AHRS init
-    CT->>CT: construct ADRC, ActuatorOutput, CalActuation (placement new)
-    CT->>CT: apply NVS calibration + disruption profile
-    CT->>T: xTaskCreateStaticPinnedToCore(core 1)
-    T->>T: op BOOT → SELF_TEST
-    T->>T: LoadCells::begin() (blocking NAU7802 init ×4)
-    T->>T: IMU begin, actuators begin
-    loop 200 ticks (~1 s): AHRS settles, actuators off
-        T->>T: controlTick (commands answered BUSY)
-    end
-    alt 4 cells up, IMU ok, E-stop released
-        T->>T: SELF_TEST → IDLE
-    else
-        T->>T: FAULT event (SELF_TEST_FAILED / ESTOP), SELF_TEST → FAULT
-    end
+## Attitude (AHRS)
+
+`AttitudeEstimator` wraps the generated Kalman AHRS (`lib/control/pivot_ahrs_ert_rtw`, MATLAB
+`ahrsfilter`, generated for 5 ms). `setPeriod(0.01)` overwrites its sensor and Kalman period
+fields before and after each step, so it integrates for 10 ms.
+
+- Stepped every tick with the newest IMU sample, as long as that sample is at most 50 ms old.
+- Its angle is used only after 100 ticks (1 s) of settling. After an IMU gap of more than 1 s the
+  filter restarts and settles again.
+- Magnetometer: `IMU_USE_MAG 0` (default) feeds a synthetic field computed from the accelerometer,
+  so roll and pitch can't be pulled by motor fields. Yaw only drifts.
+- `roll`, `pitch` = AHRS angle − the saved level offsets (`imu_off`, page "Set level here").
+
+Axis conventions (as mounted, `build_config.h`): IMU pitch + = **left** side down,
+roll + = **back** down. On the wire this becomes roll + = right side down, pitch + = front down
+(`wireTilt`).
+
+## Who drives the actuators
+
+Every tick exactly one of these writes both channels, which also feeds the driver watchdog:
+
+| Priority | Source | Needs |
+|---|---|---|
+| 1 | Homing sequence | IMU |
+| 2 | Page jog: actuator 1/2 (raw), roll/pitch (mapped), Follow load | jog keep-alive within 300 ms; mapped jog and Follow need homed |
+| 3 | Session drive (PASSIVE / ACTIVE) | homed, AHRS angle; PASSIVE also the load cells |
+| 4 | Nothing: 0 V | |
+
+### Homing (`homingTick`)
+
+Starts from a platform levelled by hand. Steps:
+
+1. **Settle** 1 s, then tare the load cells and zero the encoders. The IMU level is *not* changed.
+2. **Sweeps**: drive one axis open loop at the speed until the AHRS reads the target tilt. The
+   encoder count there becomes that side's limit. Opposite side, then back to the centre with the
+   encoder position loop (`posCmdAt`), then the other axis.
+3. **Final centre**: both axes to count 0 → homed. The driver then refuses moves past the limits.
+
+| Variant | Started by | Tilts |
+|---|---|---|
+| Custom (`kSweepsCustom`) | page "Home (4 / 2 / 4 / 3.5°)", server CALIBRATE (speed 60 %) | `HOMING_CUSTOM_DEG`: actuator 1 + 4°, 1 − 2°, 2 − 4°, 2 + 3.5° |
+| Symmetric (`kSweeps`) | page "Home ± max tilt" | ± the page's max tilt (default 3°, at most 10°) |
+
+It aborts on: IMU lost for 100 ms, actuator fault, wrong direction, the encoder not counting,
+a 15 s move timeout, or STOP. The per-side tilts reached become the caps for Follow and the
+session (`g_home.cap`). Homing is lost on reboot.
+
+### Follow load and the session target (`followTargets`)
+
+1. Per cell: `kg = max(0, (raw − tare) / scale)` from a fast EMA of the raw counts (α 0.3).
+2. Someone is on from 4 kg total, off below 2 kg held for 300 ms.
+3. ACTIVE only: each cell gets `+ offset × body weight` (offsets from the disturbance).
+4. CoP: `x = 200·((FR+BR) − (FL+BL)) / total` (+ right), `y = 200·((FL+FR) − (BL+BR)) / total` (+ front).
+5. Target tilt **toward** the CoP: right-side-down = `gain·x`, back-down = `−gain·y`, clamped to the
+   homed max tilt. `gain` = the page's Follow gain (default 0.02 °/mm, 0..0.2). Nobody on = level.
+6. `followAxisSp` maps that to the IMU axes (`ACT_ROLL_CHANNEL`, `ACT_*_DIR`, `FOLLOW_CH_SIGN`) and
+   clamps each side to its homed cap.
+
+PASSIVE uses the measured loads. ACTIVE uses the disturbed loads, so the person has to lean
+against the offsets to keep the board level.
+
+### ADRC with a hold zone
+
+`AdrcBalanceAlgo` wraps the generated first-order ADRC (`lib/control/pivot_adrc_ert_rtw`). The
+generated code is a singleton, so each axis swaps its own state in and out around each step. It runs
+when Follow load or the session drives. Each axis has setpoint `r` = target angle and measurement
+`y` = AHRS angle, in rad:
+
+```
+u  = clamp(((r − x1)·ωc − x2) / b0, ±1)
+x1 += (b0·u + x2 + 2ωo·(y − x1))·Ts
+x2 += ωo²·(y − x1)·Ts
 ```
 
-## One control tick
+`ADRC_B0` 20, `ADRC_WC` 8, `ADRC_WO` 40, `Ts` 0.01 s, the same on both axes. The setpoint is also
+clamped to ±`MAX_TILT_DEG` (3°) inside `AdrcBalanceAlgo`.
 
-```mermaid
-flowchart TD
-    W["xTaskDelayUntil(5 ms)"] --> L{"late?"}
-    L -- yes --> RA["re-anchor last_wake<br/>overrun = true, ++overruns"]
-    L -- no --> IMU
-    RA --> IMU["IImu::read → AttitudeEstimator::step<br/>roll/pitch deg − NVS level offsets"]
-    IMU --> ST{"AHRS settled?<br/>(200 ticks)"}
-    ST -- "just now" --> SF["selfTestFinish()"]
-    ST --> CMD
-    SF --> CMD["drain commandQueue<br/>→ handleCommand → OpStateMachine<br/>emit CMD_RESULT (+ STATE_CHANGED)"]
-    CMD --> SAFE["SafetyMonitor::check<br/>(E-stop, IMU, NaN, tilt, loads, overruns)"]
-    SAFE --> F{"fault and state<br/>not FAULT/BOOT/SELF_TEST?"}
-    F -- yes --> EF["enterFault: FAULT event,<br/>stopNow(), op → FAULT"]
-    F -- no --> EN
-    EF --> EN{"enabled =<br/>settled ∧ actuatorsAllowed ∧ no fault"}
-    EN -- yes --> BAL["IBalanceAlgo::step<br/>(loads + disruption offsets)"]
-    EN -- no --> SEED["balance.reset(measured angle)<br/>u = 0"]
-    BAL --> OUT["ActuatorOutput::apply<br/>slew limit, clamp ±1"]
-    SEED --> OUT
-    OUT --> EVEN{"tick even?"}
-    EVEN -- yes --> SMP["sampleTick()"]
-    EVEN -- no --> W
-    SMP --> W
-```
+- **Reset** (x1 = measured angle, x2 = 0) when it starts, so there is no kick.
+- **Hold zone**: when both axes are within 0.3° of the target, the output is 0 and the observer
+  resets. It only drives again once an axis is more than 0.6° off. The actuators don't move below
+  about 12 V, so without the zone the observer would wind up and the platform would hunt.
+- **Speed cap** after the ADRC: |u| ≤ the page's speed slider (Follow), or
+  `SESSION_UMAX_BY_LEVEL[difficulty]` (session: 60 % at level 0–1, up to 100 % at 5).
 
-## Sample tick (100 Hz)
+`b0` should be the real tilt rate at full command (rad/s). 20 is far above what the actuators
+can do, so the loop acts like a slow integrator.
 
-```mermaid
-flowchart TD
-    A["LoadCells::poll<br/>mux → each NAU7802, read if data-ready"] --> B{"op state?"}
-    B -- "ACTIVE / PAUSED" --> BW["BodyWeight: average total load<br/>for 2 s (ACTIVE only)"]
-    BW --> SEED{"body weight ready and<br/>seed not sent?"}
-    SEED -- yes --> SS["emit SESSION_SEED(seed, kg)"]
-    SEED -- no --> DG
-    SS --> DG["DisruptionGenerator::tick<br/>paused if PAUSED, no body weight,<br/>total below presence threshold, or fault"]
-    DG --> DE["emit DISTURBANCE_START / END"]
-    B -- other --> Z["offsets = 0"]
-    DE --> COP
-    Z --> COP["computeCop(loads)"]
-    COP --> CAL{"CALIBRATING?"}
-    CAL -- yes --> CS["CalibrationSequencer::tick<br/>done → CALIBRATION_RESULT,<br/>apply + persist, op → READY / IDLE"]
-    CAL -- no --> SM
-    CS --> SM["build Sample<br/>t_us, seq++, lc kg (measured, no offsets),<br/>roll/pitch 0.01°, actuator, mode, flags"]
-    SM --> Q{"postSample<br/>(timeout 0)"}
-    Q -- full --> DR["drop, ++drops,<br/>set QUEUE_DROPPED on next"]
-    Q -- ok --> SN
-    DR --> SN["writeSnapshot (web debug)"]
-```
+## Actuator driver (`src/hal/actuators.cpp`)
 
-Sample fields set here:
+`u ∈ [−1, 1]` → `V = u × ACT_VOLT_CAP` (24 V) → PWM duty `V / ACT_SUPPLY_V` (20 kHz, 10 bit) on
+the DFR0601 (INA / INB give the direction, both low = brake).
 
-| Field | Source |
-|---|---|
-| `lc[4]` | Measured loads in kg, `(raw − tare) / scale`. Disruption offsets are **not** included |
-| `roll`, `pitch` | AHRS angle minus the calibration level offset, `round-half-even(deg × 100)` |
-| `mode` | ACTIVE → 1, CALIBRATING → 2, PAUSED → the mode it paused from, everything else → 0 |
-| `actuator` | `0xFF` stub · 3 fault · 0 disabled · 2 moving · 1 holding |
-| `flags` | bit0 sensor fault · bit1 cell saturated · bit2 clock unsynced · bit3 queue dropped · bit4 disturbance active |
+- Encoders: PCNT, x4 quadrature, glitch filter 10 µs. Once homed, every drive is checked against
+  the limits: a move further out is refused, a move back inwards is allowed.
+- Reversal: coast 50 ms before driving the other way.
+- Stall: above 6 V with no count for 500 ms → actuator fault (can be turned off from the page).
+- Watchdog (esp_timer): no command for 100 ms → coast.
+- `ActuatorOutput` (slew limit `ACTUATOR_MAX_SLEW_PER_S`) and `IActuators::home()` (end-stop
+  homing) exist but the control core doesn't use them.
 
-## Balance pipeline
-
-```mermaid
-flowchart LR
-    LC["loads kg<br/>FL FR BL BR"] --> ADD(("+"))
-    OFF["disruption offsets<br/>% BW × body weight"] --> ADD
-    ADD --> DIST["disturbed loads"]
-    LC --> RAW["raw loads"]
-    DIST --> COP1["CoP disturbed"]
-    RAW --> COP2["CoP raw"]
-    COP1 --> SUB(("−"))
-    COP2 --> SUB
-    SUB --> K["× BALANCE_TILT_DEG_PER_MM<br/>clamp ±3°"]
-    CALSP["calibration sweep<br/>setpoint override"] -.-> SP
-    K --> SP["setpoint roll / pitch"]
-    SP --> ADRCR["ADRC roll axis"]
-    SP --> ADRCP["ADRC pitch axis"]
-    AHRS["measured roll / pitch"] --> ADRCR & ADRCP
-    ADRCR --> UO["u / Umax → [-1, 1]"]
-    ADRCP --> UO
-    UO --> AO["ActuatorOutput<br/>enable gate · slew ACTUATOR_MAX_SLEW_PER_S"]
-    AO --> HW["IActuators::write"]
-```
-
-- **The setpoint mapping is a placeholder** (OPEN, decision 5). With no disruption the setpoint is 0,
-  so the platform holds level.
-- **The generated ADRC is a singleton.** Its observer state lives in the global `pivot_adrc_DW`, so
-  `AdrcBalanceAlgo` keeps a private `{state, inputs}` copy per axis and swaps it in and out around
-  each `pivot_adrc_step()`, the same way `lib/control/main_loop_example.c` does.
-- **The observers are re-seeded whenever outputs are disabled.** `reset(measured)` sets `x1` to the
-  current angle and `x2` to 0, so there is no kick when actuation starts.
-- **Speed limit:** `ActuatorOutput` limits the command slew rate. This is the report's "movement must
-  be electronically speed-limited". Disabling is never rate-limited, and `stopNow()` zeroes at once.
-
-## Safety monitor
-
-Checked on every control tick, in priority order. The first match is the fault code:
-
-```mermaid
-flowchart LR
-    A{"E-stop"} -->|pressed| F1["ESTOP (1)"]
-    A --> B{"IMU fresh<br/>≤ 50 ms"}
-    B -->|no| F9["IMU_TIMEOUT (9)"]
-    B --> C{"roll/pitch NaN"}
-    C -->|yes| F3["SENSOR_NAN (3)"]
-    C --> D{"|tilt| > 6°"}
-    D -->|yes| F5["TILT_LIMIT (5)"]
-    D --> E{"check loads?"}
-    E -->|yes| G{"all cells fresh<br/>≤ 100 ms"}
-    G -->|no| F2["LOAD_CELL_TIMEOUT (2)"]
-    G --> H{"NaN / saturated /<br/>total outside −10…250 kg"}
-    H -->|yes| F4["SENSOR_NAN / CELL_SATURATED (4) /<br/>LOAD_SANITY (6)"]
-    H --> I
-    E -->|no| I{"≥ 10 overruns<br/>in a row"}
-    I -->|yes| F7["LOOP_OVERRUN (7)"]
-    I --> OK["no fault"]
-```
-
-The thresholds are **DEFERRED placeholders** in `build_config.h` (`SAFETY_*`). Load checks are
-skipped before the self-test passes and in MAINTENANCE. Any fault zeroes the actuators, emits a FAULT
-event and moves the op SM to FAULT. Leaving FAULT takes `CLEAR_FAULT`, which first drops the E-stop
-latch and is refused while any condition is still present.
-
-## Disruption generator (`src/control/disruption_gen.*`)
-
-Pure logic with a `tick(dt_ms, rng, paused)` API. Offsets are in **% of body weight**, one per cell.
+## Session: op state and safety
 
 ```mermaid
 stateDiagram-v2
-    [*] --> REST : reset()<br/>timer = rand(rest_min, rest_max)
-    REST --> HOLD : timer expired<br/>targets = rand(±max_pct) each cell<br/>scaled to keep tilt ≤ 3°<br/>timer = rand(min_ms, max_ms)<br/>emit START(id, targets, duration)
-    HOLD --> RAMP_OUT : timer expired, or paused<br/>targets = 0
-    RAMP_OUT --> REST : all offsets reached 0<br/>emit END(id)<br/>timer = rand(rest)
-    note right of HOLD
-        Outputs always move toward the
-        targets at most max_pct × dt / ramp_ms
-        per tick, so there are no steps
+    [*] --> BOOT
+    BOOT --> SELF_TEST
+    SELF_TEST --> IDLE : AHRS angle + all 4 cells up
+    SELF_TEST --> FAULT : not within 8 s (SELF_TEST_FAILED)
+    IDLE --> CALIBRATING : homing runs
+    IDLE --> PASSIVE : stream_on, mode passive
+    IDLE --> ACTIVE : stream_on, mode active
+    note right of IDLE
+        After self-test the state is derived every tick:
+        fault latched → FAULT, homing → CALIBRATING,
+        stream_on → PASSIVE / ACTIVE, else IDLE
     end note
 ```
 
-- **Tilt clamp:** `expectedTilt()` converts offsets to the CoP shift `L·Δ/100` per axis, times
-  `BALANCE_TILT_DEG_PER_MM`. If either axis is over 3°, all four targets are scaled down.
-- **Pause:** when paused, the targets go to 0 and a running disturbance ramps out. No new disturbance
-  starts until the pause ends.
-- **Replay:** the RNG is `XorShift32`, seeded from `esp_random()` when ACTIVE is entered. The seed is
-  sent in `SESSION_SEED`, so the same seed reproduces the same offsets.
-- **Profiles:** `DisruptionProfile {max_pct, min_ms, max_ms, rest_min_ms, rest_max_ms, ramp_ms}`. The
-  default is `disruption_presets::kGentle`. CMD `SET_DISRUPTION` replaces it, and it is saved to NVS.
+`stream_on`, mode and difficulty come from the server's STATE, unless the page overrides them
+(Session: Server / Off / Passive / Active + level). The page's jog, Follow and Home always take
+priority over the session.
+
+**Safety monitor** (`src/control/safety_monitor.cpp`), checked every tick after self-test. The
+first match is latched:
+
+| Order | Check | Fault |
+|---|---|---|
+| 1 | E-stop pin (none configured) | ESTOP (1) |
+| 2 | actuator driver fault | ACTUATOR_FAULT (10) |
+| 3 | no settled AHRS angle for 1.5 s | IMU_TIMEOUT (9) |
+| 4 | roll / pitch NaN | SENSOR_NAN (3) |
+| 5 | \|tilt\| > 6° (skipped while homing) | TILT_LIMIT (5) |
+| 6 | once the cells were up: not all fresh for 500 ms, NaN, saturated | LOAD_CELL_TIMEOUT (2), SENSOR_NAN, CELL_SATURATED (4) |
+| 7 | PASSIVE / ACTIVE only: total load outside −10…250 kg | LOAD_SANITY (6) |
+| 8 | 10 overruns in a row | LOOP_OVERRUN (7) |
+
+A latched fault sends a FAULT event and stops the session drive. CLEAR_FAULT (server) or
+Clear fault (page) clears the E-stop latch and actuator faults, then the session fault. It's
+refused while another fault is still present.
+
+## Disturbance (`src/control/disturbance.cpp`, ACTIVE only)
+
+One cell at a time: a random cell (never the same twice in a row) gets a positive offset of
+50–100 % of `kDifficultyMaxBw[level]` (0, 8, 16, 24, 32, 40 % of body weight). It eases in with
+a smoothstep over 1.0 s (level 1) to 0.5 s (level 5). Ramp + hold last 3–8 s, then the next cell
+takes over. Outside ACTIVE the offsets ease back to 0. The vector sent on the wire is
+`x = 200·((oFR+oBR) − (oFL+oBL))`, `y = 200·((oFL+oFR) − (oBL+oBR))` in mm.
+
+## Telemetry sample
+
+One 28 B sample per tick: CoP of the measured loads, wire tilt, disturbance vector, op state,
+difficulty, flags (sensor fault, cell saturated, clock unsynced, queue dropped, disturbance,
+calibrating). It goes to the network task's sample queue (release). Path from there:
+[telemetry_buffering.md](telemetry_buffering.md).

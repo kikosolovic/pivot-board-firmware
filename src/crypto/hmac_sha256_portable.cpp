@@ -7,7 +7,6 @@
 #include <string.h>
 
 namespace {
-
 struct ShaState {
     uint32_t h[8];
     uint64_t total;
@@ -94,8 +93,7 @@ struct HmacState {
     ShaState inner;
     uint8_t  okey[64];
 };
-
-}  // namespace
+}
 
 static_assert(sizeof(HmacState) <= 400U, "storage");
 static_assert(sizeof(ShaState) <= 256U, "storage");

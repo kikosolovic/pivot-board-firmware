@@ -1,4 +1,3 @@
-// Builds EVENT payloads (wire v2): t_us u64 | seq_at u32 | event u8 | args...
 #pragma once
 
 #include <string.h>
@@ -8,7 +7,6 @@
 #include "telemetry/packet_codec.h"
 
 namespace evt {
-
 inline EventRecord make(uint64_t t_us, uint32_t seq_at, uint8_t code, const uint8_t* args, size_t args_len) {
     EventRecord r{};
     if ((wire::kEventHeaderLen + args_len) > EVENT_MAX_PAYLOAD) { args_len = EVENT_MAX_PAYLOAD - wire::kEventHeaderLen; }
@@ -33,7 +31,6 @@ inline EventRecord cmdResult(uint64_t t, uint32_t s, uint32_t cmd_id, bool ok, u
     return make(t, s, wire::kEvtCmdResult, a, sizeof(a));
 }
 
-// roll_off / pitch_off: 0.01 deg (wire roll / pitch convention).
 inline EventRecord calibrationResult(uint64_t t, uint32_t s, bool ok, uint8_t reason, int16_t roll_off,
                                      int16_t pitch_off) {
     uint8_t a[6];
@@ -49,5 +46,4 @@ inline EventRecord fault(uint64_t t, uint32_t s, uint16_t code) {
     codec::putU16(a, code);
     return make(t, s, wire::kEvtFault, a, sizeof(a));
 }
-
-}  // namespace evt
+}

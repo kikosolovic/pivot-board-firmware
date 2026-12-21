@@ -1,5 +1,4 @@
-// Active-mode disturbance (control/disturbance.cpp) against the networking
-// simulator's rules (esp32_sim.py Disturbance).
+// Disturbance against the networking simulator's rules.
 #include <math.h>
 #include <unity.h>
 
@@ -19,24 +18,22 @@ void test_timing_per_level() {
     TEST_ASSERT_FLOAT_WITHIN(1e-5F, 0.5F, r);
 }
 
-// Once ramped in, exactly one cell carries a positive offset, for 3..8 s in all, and the
-// next one is another cell.
 void test_one_positive_cell_at_a_time() {
     Disturbance d;
     XorShift32 rng(99U);
     uint32_t id = 0U;
     float since = 0.0F;
     int cell = -1;
-    for (int i = 0; i < 100 * 120; ++i) {   // 120 s
+    for (int i = 0; i < 100 * 120; ++i) {
         d.step(0.01F, true, 3, rng);
         since += 0.01F;
         for (int c = 0; c < 4; ++c) { TEST_ASSERT_TRUE(d.offsets()[c] >= -1e-6F); }
         if (d.id() != id) {
-            if (id > 1U) { TEST_ASSERT_TRUE((since >= 3.0F - 0.02F) && (since <= 8.0F + 0.02F)); }   // ramp + hold 3..8 s
+            if (id > 1U) { TEST_ASSERT_TRUE((since >= 3.0F - 0.02F) && (since <= 8.0F + 0.02F)); }
             id = d.id();
             since = 0.0F;
         }
-        if (since > 1.0F) {   // after the ramp: one cell only
+        if (since > 1.0F) {
             int n = 0, which = -1;
             for (int c = 0; c < 4; ++c) {
                 if (d.offsets()[c] > 1e-4F) { ++n; which = c; }
@@ -55,7 +52,7 @@ void test_offsets_stay_within_difficulty() {
         Disturbance d;
         XorShift32 rng(1234U + lvl);
         float peak = 0.0F;
-        for (int i = 0; i < 100 * 60; ++i) {   // 60 s at 100 Hz
+        for (int i = 0; i < 100 * 60; ++i) {
             d.step(0.01F, true, lvl, rng);
             for (int c = 0; c < 4; ++c) { peak = fmaxf(peak, fabsf(d.offsets()[c])); }
         }
@@ -74,7 +71,6 @@ void test_eases_back_to_zero_when_inactive() {
 }
 
 void test_vector_formula() {
-    // At rest (never active) the vector is zero.
     Disturbance d;
     XorShift32 rng(3U);
     d.step(0.01F, false, 1, rng);

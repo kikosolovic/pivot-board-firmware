@@ -10,7 +10,6 @@
 #include "util/log.h"
 
 namespace {
-
 constexpr const char* TAG = "tls";
 
 class ServerTransport final : public ITransport {
@@ -29,7 +28,7 @@ public:
                 snprintf(err_, sizeof(err_), "TCP connect to %s:%u failed", host, port);
                 return false;
             }
-            plain_.setNoDelay(true);   // small frames (PONG, STATUS) must not wait for Nagle
+            plain_.setNoDelay(true);
             return true;
         }
         secure_ = true;
@@ -42,7 +41,6 @@ public:
         tls_->setHandshakeTimeout((timeout_ms + 999U) / 1000U);
         tls_->setTimeout(timeout_ms);
         const uint32_t t0 = millis();
-        // connect(ip, port, name, ...) verifies the certificate for `name`, whatever ip is.
         if (tls_->connect(ip, port, tls_name, nullptr, nullptr, nullptr) <= 0) {
             char e[48] = "";
             (void)tls_->lastError(e, sizeof(e));
@@ -94,8 +92,7 @@ private:
     bool secure_ = false;
     char err_[64] = "";
 };
-
-}  // namespace
+}
 
 ITransport& serverTransport() {
     static ServerTransport t;

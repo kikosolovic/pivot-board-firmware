@@ -11,7 +11,7 @@
 namespace {
 mbedtls_md_context_t* mdCtx(uint8_t* s) { return reinterpret_cast<mbedtls_md_context_t*>(s); }
 mbedtls_sha256_context* shaCtx(uint8_t* s) { return reinterpret_cast<mbedtls_sha256_context*>(s); }
-}  // namespace
+}
 
 static_assert(sizeof(mbedtls_md_context_t) <= 400U, "HmacSha256 storage too small");
 static_assert(sizeof(mbedtls_sha256_context) <= 256U, "Sha256 storage too small");

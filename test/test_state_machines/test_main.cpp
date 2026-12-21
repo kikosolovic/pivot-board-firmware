@@ -31,25 +31,25 @@ void test_conn_sm() {
 
 void test_ble_policy() {
     BlePolicyInputs in{true, 0, 60000U, OpState::kIdle, 5, 3, false};
-    TEST_ASSERT_FALSE(blePolicyWantsOn(in));                  // provisioned, normal boot: no BLE window
+    TEST_ASSERT_FALSE(blePolicyWantsOn(in));
     in.prov_boot = true;
-    TEST_ASSERT_TRUE(blePolicyWantsOn(in));                   // provisioning boot, inside window
+    TEST_ASSERT_TRUE(blePolicyWantsOn(in));
     in.op_state = OpState::kFault;
-    TEST_ASSERT_TRUE(blePolicyWantsOn(in));                   // FAULT does not block it
+    TEST_ASSERT_TRUE(blePolicyWantsOn(in));
     in.op_state = OpState::kIdle;
     in.uptime_ms = 10U * 60000U;
-    TEST_ASSERT_FALSE(blePolicyWantsOn(in));                  // provisioning boot, window over
+    TEST_ASSERT_FALSE(blePolicyWantsOn(in));
     in.prov_boot = false;
     in.wifi_fail_ms = 3U * 60000U;
-    TEST_ASSERT_TRUE(blePolicyWantsOn(in));                   // Wi-Fi failing N min
+    TEST_ASSERT_TRUE(blePolicyWantsOn(in));
     in.has_credentials = false;
     in.wifi_fail_ms = 0;
-    TEST_ASSERT_TRUE(blePolicyWantsOn(in));                   // unprovisioned
+    TEST_ASSERT_TRUE(blePolicyWantsOn(in));
     const OpState never[] = {OpState::kCalibrating, OpState::kReady, OpState::kPassive, OpState::kActive,
                              OpState::kPaused, OpState::kOtaUpdating};
     for (OpState s : never) {
         in.op_state = s;
-        TEST_ASSERT_FALSE(blePolicyWantsOn(in));              // never, even unprovisioned
+        TEST_ASSERT_FALSE(blePolicyWantsOn(in));
     }
 }
 
@@ -79,7 +79,7 @@ void test_command_dedupe_keeps_last_64() {
     Command c{};
     bool ok = false;
     uint8_t reason = 0;
-    for (uint32_t id = 1; id <= 65; ++id) {   // id 1 falls out of the table
+    for (uint32_t id = 1; id <= 65; ++id) {
         codec::putU32(f, id);
         TEST_ASSERT_TRUE(h.onFrame(f, 5, &c, &ok, &reason) == CmdParse::kNew);
     }
@@ -98,16 +98,16 @@ void test_safety_priorities() {
     in.check_load_range = true;
     for (int i = 0; i < 4; ++i) { in.loads_kg[i] = 10.0F; }
     TEST_ASSERT_TRUE(m.check(in) == FaultCode::kNone);
-    for (int i = 0; i < 4; ++i) { in.loads_kg[i] = -20.0F; }  // bad tare: total -80 kg
+    for (int i = 0; i < 4; ++i) { in.loads_kg[i] = -20.0F; }
     TEST_ASSERT_TRUE(m.check(in) == FaultCode::kLoadSanity);
-    in.check_load_range = false;                               // IDLE / FAULT / CALIBRATING
+    in.check_load_range = false;
     TEST_ASSERT_TRUE(m.check(in) == FaultCode::kNone);
     in.check_load_range = true;
     for (int i = 0; i < 4; ++i) { in.loads_kg[i] = 10.0F; }
     in.roll_deg = 7.0F;
     TEST_ASSERT_TRUE(m.check(in) == FaultCode::kTiltLimit);
     in.estop = true;
-    TEST_ASSERT_TRUE(m.check(in) == FaultCode::kEstop);       // E-stop wins
+    TEST_ASSERT_TRUE(m.check(in) == FaultCode::kEstop);
     in.estop = false;
     in.roll_deg = 0.0F;
     in.loads_fresh = false;
@@ -116,7 +116,7 @@ void test_safety_priorities() {
     in.loop_overrun = true;
     TEST_ASSERT_TRUE(m.check(in) == FaultCode::kNone);
     TEST_ASSERT_TRUE(m.check(in) == FaultCode::kNone);
-    TEST_ASSERT_TRUE(m.check(in) == FaultCode::kLoopOverrun); // 3 in a row
+    TEST_ASSERT_TRUE(m.check(in) == FaultCode::kLoopOverrun);
 }
 
 int main() {

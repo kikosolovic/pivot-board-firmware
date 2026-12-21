@@ -1,12 +1,5 @@
-// Bench network task, core 0: Wi-Fi + BLE provisioning, then the web page.
-//
-// Same provisioning as the release build (src/net/ble_prov, wifi_mgr): the mobile
-// app finds the board as PIVOT_xxxxxx and sends the Wi-Fi network. Differences:
-//  - only Wi-Fi credentials count (no game server is needed on the bench),
-//  - no gateway client, no telemetry buffers: once BLE is off its memory goes to
-//    the web server.
-// BLE opens when there are no credentials, after a power-cycle reset (3 quick
-// power cycles) and when Wi-Fi keeps failing (wifi_fail_min, reboots into BLE).
+// Bench build, core 0: Wi-Fi + BLE provisioning (only the Wi-Fi credentials count), then the
+// web server once BLE has released its memory. No game server.
 #include <Arduino.h>
 #include <esp_attr.h>
 #include <esp_system.h>
@@ -21,9 +14,8 @@
 
 namespace bench {
 namespace {
-
 constexpr const char* TAG = "bench_net";
-constexpr uint32_t kProvBootMagic = 0x50524F56U;  // "PROV", same as net_task
+constexpr uint32_t kProvBootMagic = 0x50524F56U;
 RTC_NOINIT_ATTR uint32_t g_prov_boot_request;
 
 StaticTask_t g_tcb;
@@ -91,7 +83,6 @@ void taskMain(void*) {
             wifi_mgr::forget();
         }
         const bool want_ble = updateBle(now, wifi_mgr::hasCredentials());
-        // BLE and the web server never share the heap: start the server once BLE is gone.
         if (!g_web_up && !want_ble && !ble_prov::active()) {
             ble_prov::releaseMemory();
             bench_web::begin();
@@ -100,8 +91,7 @@ void taskMain(void*) {
         }
     }
 }
-
-}  // namespace
+}
 
 void start(bool forget_wifi) {
     g_forget_pending = forget_wifi;
@@ -112,5 +102,4 @@ void start(bool forget_wifi) {
                                         CORE_NET);
     LOGI(TAG, "bench build: page at http://%s.local once Wi-Fi is up", MDNS_HOSTNAME);
 }
-
-}  // namespace bench
+}

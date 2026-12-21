@@ -31,12 +31,12 @@ constexpr uint8_t CTRL2_CAL_ERR  = 1U << 3;
 constexpr uint8_t CTRL2_CRS_MASK = 0x70;
 constexpr uint8_t CTRL2_CRS_320  = 0x07U << 4;
 
-constexpr uint8_t ADC_CHPS_OFF = 0x30;   // REG_CHPS bits [5:4] = 11
+constexpr uint8_t ADC_CHPS_OFF = 0x30;
 constexpr uint8_t POWER_PGA_CAP_EN = 1U << 7;
 
 constexpr uint32_t POWERUP_TIMEOUT_MS = 50U;
 constexpr uint32_t CAL_TIMEOUT_MS = 1000U;
-}  // namespace
+}
 
 bool Nau7802::writeReg(uint8_t reg, uint8_t val) {
     wire_.beginTransmission(NAU7802_ADDR);
@@ -81,9 +81,8 @@ bool Nau7802::begin() {
     ok = ok && setBits(REG_POWER, POWER_PGA_CAP_EN, POWER_PGA_CAP_EN);
     ok = ok && writeReg(REG_PU_CTRL, static_cast<uint8_t>(PU_PUD | PU_PUA | PU_AVDDS));
     if (!ok) { return false; }
-    delay(10);  // LDO settle
+    delay(10);
 
-    // Internal offset calibration of the AFE.
     if (!setBits(REG_CTRL2, CTRL2_CALS, CTRL2_CALS)) { return false; }
     const uint32_t t1 = millis();
     uint8_t c2 = CTRL2_CALS;
@@ -111,7 +110,7 @@ bool Nau7802::readRaw(int32_t* counts) {
     uint32_t v = static_cast<uint32_t>(wire_.read()) << 16;
     v |= static_cast<uint32_t>(wire_.read()) << 8;
     v |= static_cast<uint32_t>(wire_.read());
-    if ((v & 0x800000U) != 0U) { v |= 0xFF000000U; }  // sign-extend 24 -> 32
+    if ((v & 0x800000U) != 0U) { v |= 0xFF000000U; }
     *counts = static_cast<int32_t>(v);
     return true;
 }

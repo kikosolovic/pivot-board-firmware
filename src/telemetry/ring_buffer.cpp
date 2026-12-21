@@ -7,7 +7,7 @@
 SampleRing::SampleRing(uint8_t* const* blocks, size_t n_blocks, size_t samples_per_block)
     : blocks_{}, n_blocks_(0U), spb_(samples_per_block), cap_(0U), head_(0U), count_(0U), overflows_(0U) {
     for (size_t i = 0U; (i < n_blocks) && (i < kMaxBlocks); ++i) {
-        if (blocks[i] == nullptr) { break; }  // allocation failed: run with fewer blocks
+        if (blocks[i] == nullptr) { break; }
         blocks_[i] = blocks[i];
         ++n_blocks_;
     }
@@ -51,7 +51,6 @@ size_t SampleRing::peekAfter(int64_t after_seq, size_t max, Span out[kMaxSpans],
     *n_spans = 0U;
     if ((count_ == 0U) || (max == 0U)) { return 0U; }
 
-    // Seqs are strictly increasing in the ring: binary search the first > after_seq.
     size_t lo = 0U;
     size_t hi = count_;
     while (lo < hi) {
@@ -72,7 +71,7 @@ size_t SampleRing::peekAfter(int64_t after_seq, size_t max, Span out[kMaxSpans],
         left -= take;
         phys = (phys + take) % cap_;
     }
-    n -= left;  // only if spans ran out (cannot happen with kMaxSpans = blocks + 1)
+    n -= left;
     if (last_seq != nullptr) { *last_seq = seqAt(lo + n - 1U); }
     return n;
 }

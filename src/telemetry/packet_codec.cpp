@@ -3,8 +3,6 @@
 #include <string.h>
 
 namespace codec {
-
-
 void packSample(const wire::Sample& s, uint8_t out[sizeof(wire::Sample)]) {
     putU64(&out[0], s.t_us);
     putU32(&out[8], s.seq);
@@ -145,5 +143,4 @@ size_t buildStatus(uint8_t out[kStatusFrameLen], const wire::StatusPayload& st) 
     putU16(&p[21], st.fw);
     return kStatusFrameLen;
 }
-
-}  // namespace codec
+}

@@ -1,130 +1,78 @@
-# Bench build (`env:bench`)
+# Bench build (`env:bench`) and the page
 
-A test firmware with the real drivers and nothing else. It has:
+`env:bench` is the release firmware without the game server: the same control core
+(`src/bench/bench_io.cpp`), drivers and page, plus Wi-Fi / BLE provisioning. The session still runs,
+but only the page can start PASSIVE / ACTIVE.
 
-- BLE provisioning: the mobile app sets up Wi-Fi as usual.
-- One page at **http://pivot.local** with actuator controls, sensor readings and graphs.
+Nothing moves unless the page asks for it: a jog or Follow load stops 300 ms after the page's last
+keep-alive (`ACT_JOG_DEADMAN_MS`), a session drive needs a homed platform, and the driver watchdog
+coasts after 100 ms without a command.
 
-It has no control loop and no game server. **Nothing moves unless a button on the page
-is held**: jog stops 300 ms after the page stops asking (`ACT_JOG_DEADMAN_MS`), and the
-driver watchdog coasts after 100 ms without a command.
-
-Wiring: docs/hardware_bringup.md, section 1 (KiCad sheet plus the deviations to fix).
+Wiring: [hardware_bringup.md](hardware_bringup.md), section 1.
 
 ## Flash
 
-In PlatformIO pick the **env:bench** environment (status bar, or the PROJECT TASKS tree),
-then:
+```bash
+pio run -e bench -t upload
+pio run -e bench -t uploadfs     # the page; run python tools/gzip_web.py first after editing web_src/bench.html
+```
 
-1. **Upload**: `pio run -e bench -t upload`
-2. **Upload Filesystem Image**: `pio run -e bench -t uploadfs`. Run `python tools/gzip_web.py`
-   first if you changed `web_src/bench.html`.
+Without the filesystem image the board serves a short "page missing" notice. Bench and release
+share `data/`, so switching builds only needs **Upload**.
 
-Without step 2 the board serves a short "page missing" notice instead of the page.
+Wi-Fi: with no credentials, BLE opens as `PIVOT_xxxxxx` for the app (the server fields are ignored).
+If Wi-Fi keeps failing for 3 min, it reboots into BLE. The three-power-cycle reset is **off** in this
+build, because every flash or serial-monitor open counts as a power-on. The page starts once BLE is off.
 
-Wi-Fi works as in the release build:
-- No credentials: BLE opens as `PIVOT_xxxxxx` for the app.
-- 3 quick power cycles: forgets the Wi-Fi network.
-- Wi-Fi failing for 3 min: reboots into BLE.
-
-The page starts once BLE is off.
-
-To go back, pick **env:release** and upload. Both builds share `data/`, so there's no
-need to re-upload the filesystem.
-
-## The page
+## The page (`http://pivot.local`, `web_src/bench.html`)
 
 | Card | What it does |
 |---|---|
-| **Actuators** | Speed slider (% of `ACT_VOLT_CAP`), hold **−/+** per physical actuator (keys 1/Q, 2/W, Esc = stop), live counts, mm and volts. **Max tilt** (default 3°) and **Home**: the homing sequence below. **Clear fault**. |
-| **Identify actuators** | **Test actuator N** drives "+" for 1 s, measures the encoder and IMU change, then drives back. After both tests it prints the six mapping lines for `build_config.h`. **Tilt by axis** jogs roll/pitch through the mapping in the firmware, to check it. |
-| **IMU** | Roll, pitch, gravity vector, gyro rates, raw magnetometer, read rate. **Set level here** stores the level offsets. Axis check: front up → pitch +, right side down → roll +. |
-| **Load cells** | All four cells: raw, filtered, tare, counts/kg, kg, conversions per second. Also a platform view with the centre of pressure, and total kg. **Tare** (empty platform). Known weight on the platform → **scale all**, or on one cell → **FL/FR/BL/BR**. **Save to board** writes tare, scale and IMU level to NVS, where the release build reads them. |
-| **Graphs** | 10 s at 50 Hz: tilt, the four load cells plus total, actuator positions, actuator volts. |
-| **I2C bus** | **Scan** lists devices on the bus and on every mux channel. Expected: `bus: 70`, `ch0: 2A`, `ch1: 2A`, `ch2: 2A`, `ch3: 2A`, `ch4: 4A`. **Re-initialise sensors** after re-plugging. |
+| **Session** | op state, latched fault (**Clear fault**), why the session is or isn't driving, target / wire tilt, disturbance, sample counters. **Server / Off / Passive / Active** + level 1–5. Release only: **Game server** link state, **Use TLS / Use plain TCP**, STATE, clock, buffer, last error |
+| **Actuators** | voltage slider (% of `ACT_VOLT_CAP`), hold **− / +** per physical actuator (keys 1/Q, 2/W, Esc = STOP), counts, mm and volts. **Home (4 / 2 / 4 / 3.5°)**, **Home ± max tilt**, **Clear fault**, **Follow load** with its gain, **Stall detection** on / off |
+| **Identify actuators** | **Test actuator N** drives "+" for 1 s, measures the encoder and IMU change and drives back. After both it prints the mapping lines for `build_config.h`. **Tilt by axis** jogs roll / pitch through the mapping (needs homed) |
+| **IMU** | AHRS roll / pitch (and accelerometer-only tilt), gravity vector, gyro, raw mag, read stats. **Set level here** saves the level offsets to NVS |
+| **Load cells** | raw, filtered, tare, counts/kg, kg, reads/s per cell, a platform view with the CoP, total. **Tare** (empty), known weight → **scale all** or per cell. **Save to board** writes tare and scale to NVS |
+| **Graphs** | last 10 s at 50 Hz: tilt, load cells + total, actuator positions, volts |
+| **I2C bus** | **Scan** (expected `bus: 70`, `ch0..3: 2A`, `ch4: 4A`), **Re-initialise sensors** |
+
+JSON API (`src/bench/bench_web.cpp`):
+
+| Request | |
+|---|---|
+| `GET /api/b?s=<seq>` | status + graph samples newer than `seq` |
+| `POST /api/jog` `t=0..4 v=-1..1 [p=press id] [g=deg/mm]` | t = actuator 1, actuator 2, roll, pitch, Follow load. Repeat within 300 ms. `g` alone sets the Follow gain |
+| `POST /api/cmd` `c=<name>` | `stop home home_custom zero clear tare scale_cell scale_total level save scan reinit stall`, plus `cell=`, `kg=` where needed; `c=session m=server\|off\|passive\|active l=1..5`; release: `c=secure on=0\|1` |
+
+There is no authentication: anyone on the same network can move the platform.
 
 ## Suggested order
 
-1. **Actuator power off.** Open the page and run **Scan**. Every device should be listed.
-2. **IMU check:** tilt the platform by hand and confirm the signs. If one is wrong, fix
-   `IMU_BODY_FROM_CHIP`.
-3. **Load cells:** confirm each cell reacts when you press its corner, and that FL/FR/BL/BR
-   match the page. If not, change `LOAD_CELL_MUX_CHANNEL`. Then **Tare**, put a known weight
-   on, **scale all**, and **Save to board**.
-4. **Actuator power on, speed 20–30%.** Tap **+** on each actuator and confirm counts move
-   and go up. Then run **Test actuator 1** and **Test actuator 2**, paste the printed lines
-   into `build_config.h`, rebuild and upload.
-5. **Tilt by axis:** roll + should lower the right side, pitch + should raise the front.
-6. **Level the platform** with the actuator 1/2 buttons, set **Max tilt**, press **Home** and keep clear.
-   It should end with "homed" and the limits for both axes.
+1. **Actuator power off.** **Scan**: every device should be listed.
+2. **IMU:** tilt by hand and check the signs ([hardware_bringup.md](hardware_bringup.md) step 3).
+   On a level platform press **Set level here**.
+3. **Load cells:** press each corner and check it matches FL / FR / BL / BR, otherwise fix
+   `LOAD_CELL_MUX_CHANNEL`. **Tare**, known weight, **scale all**, **Save to board**.
+4. **Actuator power on, 20–30 %.** Tap **+** on each actuator: the counts must go up. Run
+   **Test actuator 1 / 2** and paste the printed lines into `build_config.h`.
+5. **Level the platform** with the actuator buttons, press **Home** and keep clear. It ends with
+   "homed" and the limits.
+6. **Tilt by axis** to check the mapping, then **Follow load**: pressing a side must lower that side
+   (`FOLLOW_CH_SIGN`).
 
-## Homing sequence
+## Homing and Follow load
 
-Starts from a platform levelled by hand. Needs the IMU (it refuses to start without IMU
-data and aborts if the IMU drops out for 100 ms).
+Both are explained in [control_loop.md](control_loop.md). In short:
 
-1. **Zero** (1 s still): load cell tare, IMU level, encoder counts = 0.
-2. **Left/right:** pitch + (left) until the IMU reads +max tilt, then pitch − (right) to
-   −max tilt, back to 0. **Up/down:** roll − (up) to −max, roll + (down) to +max, back
-   to 0. The encoder counts where each side reached max tilt are that side's limits.
-3. **Centre:** both axes back to encoder 0: **homed**.
+- **Home** tares the load cells, zeroes the encoders and tilts each side to its target, recording
+  the limits. Until homed, only the raw actuator buttons move. Homing is lost on reboot.
+- **Follow load** tilts the platform toward the person's CoP (gain × CoP, default 0.02 °/mm, at most
+  the homed tilt per side), held by the ADRC with the slider as the speed cap. It holds still while
+  the IMU or a load cell is out, and stops with the button, STOP, Esc, leaving the tab or a missed
+  keep-alive.
 
-Each tilt or return move times out after 15 s. Wrong direction (`ACT_*_DIR`), an encoder
-that counts the wrong way or not at all (`ACT_ENC_SIGN`, wiring) and actuator faults
-abort it with a message. **STOP** aborts it too.
+## Timing
 
-Rules: until homed only the raw actuator 1/2 buttons move (to level the platform);
-Tilt by axis needs homed. Once the limits are measured, the driver refuses every move
-past them, whatever asks for it (jog, identification, the sequence). Speed: the voltage
-slider (positioning never goes below `HOMING_MIN_CMD`, 13.2 V). Constants: `HOMING_*` in
-`build_config.h`. Homing is lost on reboot.
-
-## Follow load
-
-The release PASSIVE mode without disturbances, on the bench. Toggle **Follow load** on the
-Actuators card (needs homed). From the four load cells: CoP `x = 200 mm × ((FR+BR) − (FL+BL)) / total`
-(+ right), `y = 200 mm × ((FL+FR) − (BL+BR)) / total` (+ front); target tilt = gain × CoP toward the
-load (gain on the page, default 0.02 °/mm = `PASSIVE_TILT_DEG_PER_MM`), capped at the homed max tilt;
-level when the total is under `FOLLOW_MIN_TOTAL_KG` (4 kg). The release ADRC (`AdrcBalanceAlgo`,
-setpoint override, `ADRC_*` tuning) holds that tilt on the release AHRS angle; the speed slider caps
-its output. Physical sides: actuator 1 + = right side down, actuator 2 + = front down
-(`FOLLOW_CH_SIGN`). Never past the homing limits. Off with the button, STOP, Esc, leaving the tab, or
-if the page stops sending keep-alives (`ACT_JOG_DEADMAN_MS`). IMU or a load cell out: it holds still.
-
-## Tasks and timing
-
-Everything runs at one rate, 100 Hz (`BENCH_RATE_HZ`). Two tasks on core 1:
-
-- `bench_i2c` (priority 19) owns the bus. One pass every 10 ms: the IMU (BNO08x, accel + gyro
-  at 100 Hz), then all four load cells (320 SPS each, so a new conversion every pass). The IMU
-  read stops once a new accel and gyro pair is in; it only drains the whole queue when it was
-  called late.
-- `bench_io` (priority 20) runs every 10 ms and never touches I2C. It takes the newest sensor
-  values and steps the release AHRS with its period set to 10 ms (`AttitudeEstimator::setPeriod`).
-  It then runs homing / jog / Follow, with the release ADRC on a 10 ms step, and writes the actuators.
-
-A load cell that stops converting is re-initialised on its own, one cell at a time, while the IMU
-keeps being read. The IMU is only restarted after 1 s without data. The page shows the rates, IMU
-gaps and BNO08x self-resets under Follow load.
-
-The release build is unchanged: 200 Hz control with the AHRS at its generated 5 ms.
-
-## IMU tilt on the page
-
-The IMU gives the tilt through a complementary filter. Short term it follows the gyro
-(fast, blind to acceleration). Long term it is pulled to the gravity direction with time
-constant `IMU_TILT_TAU_S` (0.5 s), so gyro drift never builds up.
-
-This is a simple check filter. The release build uses the full AHRS (`pivot_ahrs`, 200 Hz)
-on the same driver.
-
-## Files
-
-| File | |
-|---|---|
-| `src/bench/bench.h` | API between the parts |
-| `src/bench/bench_io.cpp` | core 1, 100 Hz: load cells, IMU, actuators, graph buffer, JSON |
-| `src/bench/bench_net.cpp` | core 0: Wi-Fi + BLE provisioning, starts the web server |
-| `src/bench/bench_web.cpp` | `/`, `GET /api/b?s=<seq>`, `POST /api/jog`, `POST /api/cmd` |
-| `web_src/bench.html` | the page (no external files, works offline) |
-| `src/hal/*` | the same drivers as the release build |
+Two tasks on core 1, both at 100 Hz: `bench_i2c` (prio 19) reads the IMU and all four cells,
+`bench_io` (prio 20) runs the AHRS, homing / jog / Follow / session and writes the actuators. The
+page shows the loop rate, work time, sensor-task rate, IMU gaps and BNO08x resets.

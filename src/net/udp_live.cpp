@@ -43,7 +43,7 @@ size_t buildSecure(const PivotConfig& cfg, uint32_t boot_id) {
     ++g_counter;
     return head + kBody + AesGcm::kTagLen;
 }
-}  // namespace
+}
 
 void begin() { (void)g_udp.begin(0); }
 
@@ -93,5 +93,4 @@ void add(const uint8_t packed[SampleRing::kSampleBytes], uint32_t boot_id, bool 
 }
 
 uint32_t packetsSent() { return g_sent; }
-
-}  // namespace udp_live
+}

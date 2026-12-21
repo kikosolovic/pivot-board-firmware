@@ -1,190 +1,105 @@
 # Architecture
 
-> **Out of date in parts:** this page describes the v1 release (200 Hz `control_task`, wire v1, old pages). The current release is described in [release_v2.md](release_v2.md) and [protocol.md](protocol.md).
-
 ## System context
 
 ```mermaid
 flowchart TB
     User(("Speaker on<br/>the board"))
     subgraph PIVOT["PIVOT board"]
-        LC["4 × Phidgets 3135 load cells<br/>FL FR BL BR"]
+        LC["4 load cells<br/>FL FR BL BR"]
         ADC["4 × NAU7802 (24-bit ADC)"]
-        MUX["TCA9548A I²C mux"]
-        IMU["9-axis IMU<br/>(part TBD)"]
-        ES["Physical E-stop"]
+        MUX["TCA9548A I²C mux (0x70)"]
+        IMU["BNO08x IMU<br/>(mux channel 4)"]
         ESP["ESP32-WROOM-32<br/>this firmware"]
-        DRV["2x IBT-2 motor driver"]
-        ACT["2 × linear actuators<br/>+ encoders"]
+        DRV["DFRobot DFR0601<br/>dual H-bridge"]
+        ACT["2 × linear actuators<br/>+ Hall encoders"]
         LC --> ADC --> MUX -- I²C --> ESP
-        IMU -- I²C --> ESP
-        ES -- GPIO + ISR --> ESP
-        ESP -- PWM/DIR --> DRV --> ACT
+        IMU --> MUX
+        ESP -- PWM / INA / INB --> DRV --> ACT
         ACT -- encoders --> ESP
     end
     User -- stands on --> LC
-    ESP <-->|"Wi-Fi: TCP 9001 + UDP 9000"| RT["realtime service<br/>(asyncio gateway + UDP)"]
-    RT --> DB[("TimescaleDB")]
-    RT <--> DJ["Django web + API"]
-    App["React Native app"] -. "BLE (provisioning only)" .-> ESP
-    App <--> DJ
+    ESP <-->|"TCP 9001 (TLS or plain) + UDP 9000"| RT["game server<br/>(realtime gateway)"]
+    App["Mobile app"] -. "BLE (provisioning only)" .-> ESP
+    Browser["Browser"] -- "http://pivot.local" --> ESP
 ```
 
-The board only measures, controls and moves data. The stability score, voice analysis and session
-storage all live on the server. The only calculation on the board is the centre of pressure (CoP),
-and that is for the debug page.
+The board measures, controls the platform tilt and streams telemetry. Scores and session storage
+live on the server. The E-stop is a switch in the 24 V actuator supply; the firmware does not read
+it (`pins::kEstop = -1`).
+
+## Builds
+
+| Env | What runs |
+|---|---|
+| `release` (default), `web`, `debug` | control core (`src/bench/bench_io.cpp`) + web page + game-server link (`src/net/`) |
+| `bench` | control core + web page, Wi-Fi/BLE provisioning only, no game server |
+| `sim` | `release` with the sensors and actuators replaced by a model (`src/sim/`) |
+| `native` | host unit tests of the pure-logic modules |
+
+Release and bench share the same control core; the bench build just has no network task.
 
 ## Cores and tasks
 
 ```mermaid
 flowchart LR
-    subgraph Core1["Core 1 (control)"]
-        CT["control_task<br/>prio 20 · 200 Hz<br/>vTaskDelayUntil"]
+    subgraph Core1["Core 1"]
+        IO["bench_io<br/>prio 20 · 100 Hz<br/>control, session, telemetry"]
+        I2C["bench_i2c<br/>prio 19 · 100 Hz<br/>owns the I²C bus"]
     end
-    subgraph Core0["Core 0 (network)"]
-        NT["net_task<br/>prio 10 · 10 ms tick"]
-        OTA["ota task<br/>prio 5 · only during OTA"]
-        WEB["AsyncWebServer / AsyncTCP<br/>(library tasks)"]
-        SYS["Wi-Fi + Bluedroid stacks<br/>(system tasks)"]
+    subgraph Core0["Core 0"]
+        NT["net_task<br/>prio 10 · 10 ms<br/>(release only)"]
+        WEB["AsyncWebServer / AsyncTCP"]
+        SYS["Wi-Fi, BLE, esp_timer"]
     end
-    CT -- "sampleQueue (32 × 36 B)" --> NT
-    CT -- "eventQueue (16 × EventRecord)" --> NT
-    OTA -- "eventQueue (OTA_PROGRESS)" --> NT
-    NT -- "commandQueue (8 × Command)" --> CT
-    OTA -- "commandQueue (kInternalOtaFailed)" --> CT
-    CT -- "DebugSnapshot (portMUX)" --> WEB
-    CT -. "requestSaveCalibration / Disruption" .-> NT
+    I2C -- "SensorFrame (spinlock)" --> IO
+    IO -- "sample queue (200 × 28 B)" --> NT
+    IO -- "event queue (16)" --> NT
+    NT -- "command queue (8)" --> IO
+    NT -- "atomics: stream_on, mode, difficulty" --> IO
+    IO -- "status + graph ring (mutex)" --> WEB
+    WEB -- "jog / cmd queue" --> IO
 ```
 
-| Task | Core | Priority | Period | Owns |
+| Task | Core | Prio | Period | Does |
 |---|---|---|---|---|
-| `control_task` | 1 | 20 | 5 ms (200 Hz) | `Wire` (I²C), op SM, load cells, IMU + AHRS, ADRC, safety monitor, disruption generator, calibration sequencer, actuator output |
-| `net_task` | 0 | 10 | 10 ms | Wi-Fi, BLE provisioning, connectivity SM, gateway client, ring buffer, event buffer, UDP live, NVS writes, web push |
-| `ota` | 0 | 5 | one-shot | HTTP download + flash write, created only for START_OTA |
+| `bench_i2c` | 1 | 19 | 10 ms | IMU read, all four load cells, sensor re-init, I²C scan |
+| `bench_io` | 1 | 20 | 10 ms | AHRS, homing, jog, Follow load, session (op state, safety, disturbance), ADRC, actuator writes, telemetry samples, page status |
+| `net_task` | 0 | 10 | 10 ms | Wi-Fi, BLE provisioning policy, SNTP, gateway client, ring buffer, UDP LIVE, events; starts the web server |
+| actuator watchdog | esp_timer | – | – | coasts both actuators if no command for `ACT_WATCHDOG_MS` |
+
+In the bench build `bench_net` (core 0) does Wi-Fi + BLE and then starts the web server.
 
 Rules the code keeps:
 
-- **The control task never blocks on the network.** It posts with timeout 0. If the sample queue is
-  full, it drops the sample and sets `FLAG_QUEUE_DROPPED` on the next one.
-- **No heap use in the control loop.** All big objects are static or placement-constructed at boot.
-  The ring buffer is allocated once in `net_task::start()`, before Wi-Fi and BLE take the heap.
-- **NVS writes happen on core 0 only.** Core 1 posts calibration and disruption results to a mailbox
-  (`ipc::requestSave*`), and `net_task` writes them (`ipc::servicePersist`).
-- **Shared state** uses atomics (`ipc::g_op_state`, `g_conn_state`, `g_last_seq`, `g_streaming`) and
-  short `portMUX` critical sections (debug snapshot, clock offset).
+- **The control task never blocks on I²C or the network.** The sensor task publishes the newest
+  values; queue posts use timeout 0. A full sample queue drops the sample and flags the next one
+  `QUEUE_DROPPED`.
+- **BLE and the big heap users never coexist.** The sample queue, the outage ring and the web server
+  are allocated only after BLE provisioning has released its memory.
+- **One writer per shared value**: atomics for the session settings and op state, short critical
+  sections for the sensor frame and page status.
 
-## Data flow between the cores
-
-```mermaid
-flowchart LR
-    subgraph C1["Core 1: control_task"]
-        S["build Sample<br/>(36 B packed struct)"]
-        E["emit EventRecord<br/>(STATE_CHANGED, CMD_RESULT,<br/>FAULT, DISTURBANCE_*, …)"]
-        H["handleCommand → OpStateMachine"]
-    end
-    subgraph C0["Core 0: net_task"]
-        Q1[["sampleQueue"]]
-        Q2[["eventQueue"]]
-        Q3[["commandQueue"]]
-        R["SampleRing<br/>2000 samples / 20 s"]
-        U["udp_live<br/>5 samples/packet"]
-        EB["EventBuffer<br/>64 entries"]
-        CH["CommandHandler<br/>parse + dedupe"]
-        GW["GatewayClient"]
-    end
-    S --> Q1 --> R
-    Q1 --> U --> UDP(("UDP 9000"))
-    E --> Q2 --> EB --> GW
-    R -- "BATCH every batch_interval_ms" --> GW
-    GW <--> TCP(("TCP 9001"))
-    GW -- "CMD frame" --> CH --> Q3 --> H
-    H --> E
-```
-
-## Module layers
-
-Arrows point from user to dependency. The pure-logic modules (marked ★) have no Arduino or FreeRTOS
-dependency and are built in the `native` test env.
-
-```mermaid
-flowchart TB
-    main["main.cpp"]
-    subgraph tasks["Tasks"]
-        ctl["control/control_task"]
-        net["net/net_task"]
-    end
-    subgraph app["app/"]
-        op["op_state_machine ★"]
-        conn["conn_state_machine ★<br/>+ BLE policy"]
-        cmd["command_handler ★"]
-        ipc["ipc (queues, atomics,<br/>snapshot, persist mailbox)"]
-        evb["event_builder ★"]
-    end
-    subgraph control["control/"]
-        att["attitude_estimator"]
-        bal["balance_algo/<br/>IBalanceAlgo → AdrcBalanceAlgo"]
-        dis["disruption_gen ★"]
-        saf["safety_monitor ★"]
-        cop["cop.h ★"]
-    end
-    cal["calibration/calibration ★"]
-    subgraph netm["net/"]
-        gw["gateway_client"]
-        udp["udp_live"]
-        wifi["wifi_mgr"]
-        ble["ble_prov"]
-        ota["ota"]
-        clk["clock_sync"]
-        tr["transport (ITransport)"]
-    end
-    subgraph telem["telemetry/ + protocol/ + crypto/"]
-        ring["ring_buffer ★"]
-        ebuf["event_buffer ★"]
-        codec["packet_codec ★"]
-        fp["frame_parser ★"]
-        wf["wire_format.h ★"]
-        hmac["hmac_sha256<br/>(mbedTLS / portable ★)"]
-    end
-    subgraph hal["hal/"]
-        lc["load_cells → nau7802"]
-        imu["imu (IImu)"]
-        act["actuators (IActuators)"]
-        es["estop"]
-    end
-    store["storage/config_store<br/>(NVS / Preferences)"]
-    web["web/debug_server"]
-    gen[("lib/control<br/>pivot_ahrs · pivot_adrc<br/>(generated, unmodified)")]
-
-    main --> ctl & net & store & ipc
-    ctl --> op & saf & dis & cal & att & bal & lc & imu & act & es & ipc & evb & clk
-    net --> conn & cmd & gw & udp & wifi & ble & ota & ring & ebuf & web & ipc & store
-    gw --> tr & fp & codec & ring & ebuf & cmd & clk
-    udp --> codec
-    codec --> hmac & wf
-    att --> gen
-    bal --> gen & cop
-    ota --> hmac
-```
-
-## Source map
+## Module map
 
 | Path | Responsibility |
 |---|---|
-| `src/main.cpp` | Loads config, handles the power-cycle reset counter, creates the queues, starts both tasks |
-| `include/build_config.h` | Every compile-time tunable: rates, buffer sizes, ports, thresholds, task layout |
-| `include/pins.h` | GPIO map (all TODO placeholders) |
-| `include/version.h` | `FW_VERSION`, sent in HELLO |
-| `src/app/` | State machines, command parsing/dedupe, event payload builders, inter-core plumbing |
-| `src/control/` | Control task, AHRS wrapper, balance algorithm interface + ADRC adapter, disruption generator, safety monitor, CoP |
-| `src/calibration/` | Calibration sequencer (tare, IMU level, homing hook, 360° sweep, checks) |
-| `src/hal/` | Load cells (NAU7802 via TCA9548A), BNO08x IMU, IBT-2 actuators (PWM, PCNT encoders, homing, limits) + speed-limited output stage, E-stop |
-| `src/net/` | Net task, Wi-Fi, BLE provisioning, gateway TCP client, UDP live sender, OTA, board clock, transport interface |
-| `src/protocol/` | Wire structs and constants, streaming frame parser |
-| `src/telemetry/` | Sample helpers, packet codec (header + samples + HMAC tag), ring buffer, event buffer |
-| `src/crypto/` | HMAC-SHA256 / SHA-256: mbedTLS on the ESP32, a portable version for host tests |
-| `src/storage/` | NVS schema, defaults and store |
-| `src/web/` | Async web server + WebSocket push for the debug page |
-| `src/util/` | Logging macro (`LOGE/W/I/D`), deterministic RNG (xorshift32) |
-| `lib/control/` | Embedded Coder output (AHRS + ADRC). `library.json` builds only the two `.c` files |
-| `web_src/` → `data/` | Debug page sources, gzipped into `data/` for LittleFS by `tools/gzip_web.py` |
-| `test/` | Unity host tests for the pure-logic modules |
+| `src/main.cpp` | Config load, power-cycle reset counter, starts the control core and (release) the network task |
+| `include/build_config.h` | Compile-time tunables |
+| `include/pins.h` | GPIO map |
+| `include/version.h` | `FW_VERSION` (0x0200), sent in HELLO and STATUS |
+| `src/bench/bench_io.cpp` | The control core: sensor task, control task, homing, Follow load, session, page JSON |
+| `src/bench/bench_web.cpp` | Web server: page + JSON API |
+| `src/bench/bench_net.cpp` | Bench build only: Wi-Fi + BLE, then the web server |
+| `src/control/` | AHRS wrapper, ADRC wrapper (`balance_algo/`), disturbance, safety monitor, CoP |
+| `src/hal/` | Load cells (NAU7802 via mux), IMU drivers (BNO08x / ICM-20948 / MMA8451), actuator driver, E-stop |
+| `src/net/` | Network task, Wi-Fi, BLE provisioning, gateway client, UDP LIVE, transport (TCP / TLS), clock |
+| `src/app/` | Op / fault enums, conn state machine + BLE policy, command dedupe, event builders, inter-core queues |
+| `src/protocol/` | Wire v2 structs and constants, frame parser |
+| `src/telemetry/` | Sample helpers, packet codec, outage ring buffer |
+| `src/crypto/` | HMAC-SHA256 (mbedTLS / portable), AES-256-GCM (mbedTLS) |
+| `src/storage/` | NVS schema and store |
+| `src/sim/` | Platform model for `env:sim` |
+| `lib/control/` | MATLAB-generated AHRS and ADRC (unmodified) |
+| `web_src/bench.html` → `data/bench.html.gz` | The page, gzipped by `tools/gzip_web.py` |
+| `test/` | Unity host tests |

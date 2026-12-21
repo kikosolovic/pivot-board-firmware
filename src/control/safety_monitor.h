@@ -1,5 +1,4 @@
-// Safety monitor skeleton (spec 13). Thresholds are DEFERRED: placeholders live
-// in build_config.h. Any finding -> FAULT, actuators to zero. Pure logic.
+// Safety monitor: the highest-priority fault this tick. Thresholds are placeholders (build_config.h).
 #pragma once
 
 #include <stdint.h>
@@ -7,24 +6,21 @@
 #include "app/events.h"
 
 struct SafetyInputs {
-    bool estop;                 // E-stop pressed (or wire cut)
+    bool estop;
     float loads_kg[4];
-    bool loads_fresh;           // every cell produced a conversion within LOAD_CELL_TIMEOUT_MS
+    bool loads_fresh;
     bool cell_saturated;
     float roll_deg;
     float pitch_deg;
     bool imu_fresh;
-    bool loop_overrun;          // this tick started late
-    bool check_loads;           // false before load cells are up (self-test) or in MAINTENANCE
-    // Total-load range (LoadSanity). Only meaningful against a valid tare and
-    // only where loads drive anything: READY, PASSIVE, ACTIVE, PAUSED. Off in
-    // IDLE/FAULT (a bad stored tare would otherwise lock the board in FAULT,
-    // since CALIBRATE is what fixes it) and in CALIBRATING (it re-tares).
+    bool loop_overrun;
+    bool check_loads;
+    // Total-load range, only where loads drive anything (PASSIVE, ACTIVE): off in IDLE / FAULT so a
+    // bad stored tare cannot lock the board in FAULT.
     bool check_load_range;
-    // Homing drives the actuators to their end stops, which can tilt the platform
-    // past the limit on purpose: the tilt check is skipped while it runs.
+    // Off while homing: it tilts to the limits on purpose.
     bool skip_tilt;
-    bool actuator_fault;        // actuator driver reports stall / homing timeout
+    bool actuator_fault;
 };
 
 struct SafetyLimits {
@@ -38,7 +34,6 @@ class SafetyMonitor {
 public:
     explicit SafetyMonitor(const SafetyLimits& lim) : lim_(lim) {}
 
-    // Highest-priority problem present this tick, or kNone.
     FaultCode check(const SafetyInputs& in);
 
     uint32_t consecutiveOverruns() const { return overruns_; }

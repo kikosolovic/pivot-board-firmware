@@ -28,10 +28,8 @@ void addHttpService() {
 
 bool g_nbns_up = false;
 
-// (Re)started on every connect: after a Wi-Fi drop (or a connect that happened while
-// BLE provisioning owned the STA) the responder does not always announce again, and
-// pivot.local stopped resolving. Also answers NetBIOS, so Windows finds http://pivot/
-// even where the network drops multicast (mDNS).
+// Restarted on every connect: after a drop the responder did not always announce again.
+// NetBIOS too, so Windows finds http://pivot/ where multicast is dropped.
 void startMdns() {
     if (g_mdns_up) {
         MDNS.end();
@@ -50,7 +48,7 @@ void startMdns() {
         if (g_nbns_up) { LOGI(TAG, "NetBIOS: %s", MDNS_HOSTNAME); }
     }
 }
-}  // namespace
+}
 
 bool hasCredentials() {
     wifi_config_t cfg{};
@@ -59,13 +57,13 @@ bool hasCredentials() {
 }
 
 void begin() {
-    WiFi.setHostname(MDNS_HOSTNAME);   // DHCP hostname; must precede WiFi.mode()
+    WiFi.setHostname(MDNS_HOSTNAME);
     WiFi.mode(WIFI_STA);
-    WiFi.setSleep(false);          // decision 27: power save off
+    WiFi.setSleep(false);
     WiFi.setAutoReconnect(true);
     if (hasCredentials()) {
         LOGI(TAG, "connecting with stored credentials");
-        WiFi.begin();               // uses the config stored by esp_wifi / prov manager
+        WiFi.begin();
     } else {
         LOGI(TAG, "no stored Wi-Fi credentials");
     }
@@ -86,7 +84,6 @@ void tick(uint32_t now_ms) {
         }
         g_was_up = is_up;
     }
-    // While BLE provisioning runs, the provisioning manager owns the STA.
     if (!is_up && !ble_prov::active() && hasCredentials() && ((now_ms - g_last_attempt_ms) > WIFI_CONNECT_TIMEOUT_MS)) {
         g_last_attempt_ms = now_ms;
         LOGD(TAG, "retrying");
@@ -105,7 +102,7 @@ int8_t rssi() { return up() ? static_cast<int8_t>(WiFi.RSSI()) : static_cast<int
 
 void forget() {
     LOGW(TAG, "forgetting Wi-Fi credentials");
-    WiFi.disconnect(true, true);   // wifioff, eraseap
+    WiFi.disconnect(true, true);
     WiFi.mode(WIFI_STA);
     WiFi.setSleep(false);
     g_fail_since_ms = millis();
@@ -118,5 +115,4 @@ void advertiseHttp(uint16_t port) {
     g_http_port = port;
     addHttpService();
 }
-
-}  // namespace wifi_mgr
+}

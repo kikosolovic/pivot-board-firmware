@@ -1,7 +1,4 @@
-// Parses CMD frames and de-duplicates them by cmd_id (wire v2). Pure logic, used by
-// the network task. Each command gets exactly one CMD_RESULT: the control core
-// answers new ones; a resent cmd_id is answered again from this table without
-// running twice (the simulator keeps the last 64).
+// CMD parsing and dedupe by cmd_id: a resent id is answered from the table, not run twice.
 #pragma once
 
 #include <stddef.h>
@@ -11,16 +8,15 @@
 #include "build_config.h"
 
 enum class CmdParse : uint8_t {
-    kNew,               // forward `cmd` to the control core
-    kDuplicatePending,  // seen, result not known yet: ignore
-    kDuplicateDone,     // seen and answered: resend the result (ok / reason out-params)
-    kMalformed,         // shorter than cmd_id + cmd: protocol error
+    kNew,
+    kDuplicatePending,
+    kDuplicateDone,
+    kMalformed,
 };
 
 class CommandHandler {
 public:
     CmdParse onFrame(const uint8_t* payload, size_t len, Command* cmd, bool* ok, uint8_t* reason);
-    // Called for every CMD_RESULT the control core produced.
     void recordResult(uint32_t cmd_id, bool ok, uint8_t reason);
 
 private:

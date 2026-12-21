@@ -1,5 +1,4 @@
-// Codec tests, wire v2. Reference bytes were produced with the networking
-// simulator's own wire_v2.py (pivot-board-sim) for the same inputs.
+// Codec tests: reference bytes from the networking simulator's wire_v2.py.
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -11,7 +10,7 @@
 
 namespace {
 const char* kKey = "demo-token-1";
-constexpr size_t kS = sizeof(wire::Sample);   // 28
+constexpr size_t kS = sizeof(wire::Sample);
 
 void fromHex(const char* hex, uint8_t* out, size_t n) {
     for (size_t i = 0; i < n; ++i) {
@@ -23,8 +22,6 @@ void fromHex(const char* hex, uint8_t* out, size_t n) {
 
 const uint8_t* key() { return reinterpret_cast<const uint8_t*>(kKey); }
 
-// Sample(1700000000123456, 42, cop 12.34/-56.78 mm, roll 1.23, pitch -4.56 deg,
-//        dist 7.5/-3.2 mm, op 6, difficulty 3, flags 21)
 wire::Sample refSample() {
     wire::Sample s{};
     s.t_us = 1700000000123456ULL;
@@ -40,7 +37,7 @@ wire::Sample refSample() {
     s.flags = wire::kFlagSensorFault | 4U | wire::kFlagDisturbance;
     return s;
 }
-}  // namespace
+}
 
 void setUp() {}
 void tearDown() {}
@@ -86,7 +83,6 @@ void test_status_matches_python() {
 }
 
 void test_packed_struct_equals_serialised() {
-    // On little-endian targets the packed struct IS the wire format.
     const wire::Sample s = refSample();
     uint8_t packed[28];
     codec::packSample(s, packed);
@@ -97,8 +93,8 @@ void test_packed_struct_equals_serialised() {
 }
 
 void test_angle_rounding_half_even_and_clamp() {
-    TEST_ASSERT_EQUAL_INT16(12, angleToWire(0.125F));    // Python round(12.5) == 12
-    TEST_ASSERT_EQUAL_INT16(38, angleToWire(0.375F));    // round(37.5) == 38
+    TEST_ASSERT_EQUAL_INT16(12, angleToWire(0.125F));
+    TEST_ASSERT_EQUAL_INT16(38, angleToWire(0.375F));
     TEST_ASSERT_EQUAL_INT16(-12, angleToWire(-0.125F));
     TEST_ASSERT_EQUAL_INT16(32767, angleToWire(1000.0F));
     TEST_ASSERT_EQUAL_INT16(-32768, angleToWire(-1000.0F));
@@ -136,7 +132,7 @@ void test_streaming_encoder_equals_one_shot() {
     uint8_t tag[8];
     codec::MessageEncoder enc;
     enc.begin(key(), strlen(kKey), wire::kMsgBatch, 1, 2, 3, hdr);
-    enc.addSamples(samples, kS);        // split as if across ring spans
+    enc.addSamples(samples, kS);
     enc.addSamples(&samples[kS], 2 * kS);
     enc.finish(tag);
     TEST_ASSERT_EQUAL_HEX8_ARRAY(one, hdr, 12);
@@ -144,14 +140,13 @@ void test_streaming_encoder_equals_one_shot() {
 }
 
 void test_frame_parser_split_and_back_to_back() {
-    // STATE (len 6, type 3, 5 B payload) followed by PING (len 9, type 6).
     const uint8_t bytes[] = {6, 0, 0, 0, 3, 1, 0xD0, 0x07, 100, 0,
                              9, 0, 0, 0, 6, 1, 2, 3, 4, 5, 6, 7, 8};
     uint8_t buf[64];
     FrameParser p(buf, sizeof(buf));
     FrameParser::Result r = FrameParser::Result::kNeedMore;
     size_t off = 0;
-    while (r != FrameParser::Result::kFrame) { off += p.feed(&bytes[off], 1, &r); }  // byte by byte
+    while (r != FrameParser::Result::kFrame) { off += p.feed(&bytes[off], 1, &r); }
     TEST_ASSERT_EQUAL_UINT8(3, p.type());
     TEST_ASSERT_EQUAL_UINT32(5, p.payloadLen());
     TEST_ASSERT_EQUAL_UINT16(2000, codec::getU16(&p.payload()[1]));

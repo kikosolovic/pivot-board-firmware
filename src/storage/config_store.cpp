@@ -8,7 +8,6 @@
 
 namespace config_store {
 namespace {
-
 constexpr const char* TAG = "cfg";
 
 PivotConfig g_cfg;
@@ -41,8 +40,7 @@ void readRest(Preferences& p, PivotConfig* c) {
     c->web_debug = p.getBool("web_debug", c->web_debug) || (PIVOT_WEB_DEBUG_FORCED != 0);
     c->net_secure = p.getBool("net_secure", c->net_secure);
 }
-
-}  // namespace
+}
 
 void load(PivotConfig* out) {
     if (g_mtx == nullptr) { g_mtx = xSemaphoreCreateMutexStatic(&g_mtx_buf); }
@@ -59,10 +57,7 @@ void load(PivotConfig* out) {
     if (ver == CONFIG_SCHEMA_VERSION) {
         readRest(p, &g_cfg);
     } else {
-        // Migration point. No older schema exists yet, so reset everything but
-        // the credentials (never wiped) and record the new version.
         LOGW(TAG, "schema %u != %u: resetting non-credential config", ver, CONFIG_SCHEMA_VERSION);
-        // Credentials and boot_counter are separate keys and are left alone.
         (void)p.remove("lc_tare");
         (void)p.remove("lc_scale");
         (void)p.remove("imu_off_roll");
@@ -176,5 +171,4 @@ void clearBootCounter() {
     (void)p.putUInt("boot_counter", 0U);
     p.end();
 }
-
-}  // namespace config_store
+}

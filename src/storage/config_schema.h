@@ -1,4 +1,4 @@
-// NVS config schema (spec 12), namespace "pivot". Unencrypted.
+// NVS config, namespace "pivot", unencrypted.
 #pragma once
 
 #include <stdint.h>
@@ -14,23 +14,21 @@ constexpr size_t SERVER_HOST_MAX = 64U;
 struct PivotConfig {
     uint16_t schema_ver;
 
-    // Credentials (from BLE provisioning). Never wiped by a schema migration.
     uint32_t device_id;
     char device_token[DEVICE_TOKEN_MAX + 1U];  // HMAC key; never logged, never sent
     char server_host[SERVER_HOST_MAX + 1U];
     uint16_t udp_port;
     uint16_t tcp_port;
 
-    // Calibration
-    float lc_tare[4];       // raw counts at zero load, FL FR BL BR
-    float lc_scale[4];      // counts per kg
-    float imu_off_roll;     // deg
-    float imu_off_pitch;    // deg
+    float lc_tare[4];
+    float lc_scale[4];
+    float imu_off_roll;
+    float imu_off_pitch;
 
     uint16_t ble_boot_window_min;
     uint16_t wifi_fail_min;
     bool web_debug;
-    bool net_secure;        // TLS + AES-GCM LIVE (else plain TCP + HMAC LIVE, HELLO flag BENCH)
+    bool net_secure;
 
     bool hasServerCredentials() const {
         return (device_id != 0U) && (device_token[0] != '\0') && (server_host[0] != '\0');

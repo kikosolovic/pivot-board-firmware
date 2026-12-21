@@ -26,7 +26,7 @@ bool levelActive() {
 void IRAM_ATTR onEdge() {
     if (levelActive()) { g_latched.store(true); }
 }
-}  // namespace
+}
 
 void begin() {
 #if PIVOT_SIM
@@ -45,7 +45,7 @@ void begin() {
 bool active() {
     const bool level = levelActive();
 #if PIVOT_SIM
-    if (level) { g_latched.store(true); }   // no pin ISR in the simulator: latch on poll
+    if (level) { g_latched.store(true); }
 #endif
     return g_latched.load() || level;
 }
@@ -53,5 +53,4 @@ bool active() {
 void clearLatch() { g_latched.store(levelActive()); }
 
 bool configured() { return PIVOT_SIM || (pins::kEstop >= 0); }
-
-}  // namespace estop
+}

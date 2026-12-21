@@ -1,6 +1,5 @@
-// Centre of pressure: the only calculation done on the board (spec 14).
-//   x = L*((FR+BR) - (FL+BL)) / total   (left/right)
-//   y = L*((FL+FR) - (BL+BR)) / total   (back/front)
+// Centre of pressure, L = half span: x = L*((FR+BR) - (FL+BL)) / total (+ right),
+// y = L*((FL+FR) - (BL+BR)) / total (+ front).
 #pragma once
 
 #include "build_config.h"
@@ -9,7 +8,7 @@ struct Cop {
     float x_mm;
     float y_mm;
     float total_kg;
-    bool valid;     // false when nobody is on the board
+    bool valid;
 };
 
 inline Cop computeCop(const float lc[4], float half_span_mm) {

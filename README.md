@@ -3,12 +3,13 @@
 ESP32 firmware for **PIVOT** (Postural Improvement and Vocal Optimization Trainer), an actuated
 balance board used while practising public speaking (SDU Expert in Teams, with AllGoodSpeakers).
 
-- Reads 4 load cells (NAU7802 via a TCA9548A mux) and an IMU, and runs the generated AHRS + ADRC
-  from `lib/control`
-- Adds random, ramped, ±3°-clamped disturbances in active mode
-- Streams 100 Hz telemetry to the realtime server: UDP for the live view, TCP BATCH/ACK with a 30 s
-  outage buffer for the stored record
-- BLE provisioning, server-triggered OTA, web debug page
+- Reads 4 load cells (NAU7802 via a TCA9548A mux) and a BNO08x IMU, and runs the generated AHRS +
+  ADRC from `lib/control` at 100 Hz
+- Tilts the platform toward the person's centre of pressure; in active mode a random, ramped
+  per-cell disturbance is added to the loads
+- Streams 100 Hz telemetry to the game server: UDP for the live view, TCP (TLS) BATCH/ACK with a
+  10 s outage buffer for the stored record
+- BLE provisioning, a web page at `http://pivot.local` for bring-up and control (no OTA)
 
 ```bash
 pio run -e release -t upload

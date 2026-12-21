@@ -1,8 +1,7 @@
-// Web server (bench and release builds): one page (web_src/bench.html -> LittleFS
-// /bench.html.gz) and
-//   GET  /api/b?s=<seq>          status + graph samples newer than seq
-//   POST /api/jog   t=0..4 v=-1..1 [g=deg/mm]   hold-to-move (repeat < ACT_JOG_DEADMAN_MS); t=4 follow load
-//   POST /api/cmd   c=<name> [cell=0..3] [kg=..]   (release: c=secure on=0|1)
+// Web server (bench and release): the page (LittleFS /bench.html.gz) and
+//   GET  /api/b?s=<seq>                     status + graph samples newer than seq
+//   POST /api/jog  t=0..4 v=-1..1 [p=] [g=]  hold-to-move, t=4 Follow load
+//   POST /api/cmd  c=<name> [cell=] [kg=]    (also c=session, and c=secure in release)
 #include <ESPAsyncWebServer.h>
 #include <LittleFS.h>
 #include <stdlib.h>
@@ -15,11 +14,10 @@
 
 namespace bench_web {
 namespace {
-
 constexpr const char* TAG = "bench_web";
-constexpr size_t kJsonCap = 8192U;   // ~2 KB status + up to 40 samples (~120 B each)
+constexpr size_t kJsonCap = 8192U;
 AsyncWebServer* g_server = nullptr;
-char* g_json = nullptr;   // async_tcp task only
+char* g_json = nullptr;
 
 struct NamedCmd {
     const char* name;
@@ -50,15 +48,14 @@ void onData(AsyncWebServerRequest* r) {
         r->send(500, "text/plain", "status too large");
         return;
     }
-    // Sent straight from g_json (no 12 KB String copy: TLS needs that heap). The page
-    // polls one request at a time, so g_json is not rewritten while it is being sent.
+    // Sent straight from g_json (no String copy: TLS needs that heap). The page polls one
+    // request at a time, so g_json is not rewritten while it is being sent.
     AsyncWebServerResponse* res = r->beginResponse(200, "application/json", reinterpret_cast<const uint8_t*>(g_json), n);
     res->addHeader("Cache-Control", "no-store");
     r->send(res);
 }
 
 void onJog(AsyncWebServerRequest* r) {
-    // g alone: only set the follow-load gain (does not touch a running jog / follow).
     if (r->hasParam("g", true)) { bench_io::setFollowGain(r->getParam("g", true)->value().toFloat()); }
     if (r->hasParam("g", true) && !r->hasParam("t", true)) {
         r->send(200, "text/plain", "ok");
@@ -85,7 +82,7 @@ void onCmd(AsyncWebServerRequest* r) {
         return;
     }
     const String name = r->getParam("c", true)->value();
-    if (name == "session") {   // m = server | off | passive | active, l = active-mode level 1..5
+    if (name == "session") {
         const String m = r->hasParam("m", true) ? r->getParam("m", true)->value() : String("server");
         const long l = r->hasParam("l", true) ? r->getParam("l", true)->value().toInt() : 0;
         bench_io::SessCtl ctl = bench_io::kSessServer;
@@ -104,7 +101,7 @@ void onCmd(AsyncWebServerRequest* r) {
         return;
     }
 #if !PIVOT_BENCH
-    if (name == "secure") {   // game server link: 1 = TLS + AES-GCM LIVE, 0 = plain TCP + HMAC LIVE
+    if (name == "secure") {
         const bool on = r->hasParam("on", true) && (r->getParam("on", true)->value().toInt() != 0);
         config_store::saveNetSecure(on);
         r->send(200, "text/plain", "ok");
@@ -122,8 +119,7 @@ void onCmd(AsyncWebServerRequest* r) {
     }
     r->send(400, "text/plain", "unknown command");
 }
-
-}  // namespace
+}
 
 void begin() {
     if (g_server != nullptr) { return; }
@@ -141,10 +137,8 @@ void begin() {
     g_server->on("/api/b", HTTP_GET, onData);
     g_server->on("/api/jog", HTTP_POST, onJog);
     g_server->on("/api/cmd", HTTP_POST, onCmd);
-    // Everything else lands on the one page.
     g_server->onNotFound([](AsyncWebServerRequest* r) { r->redirect("/"); });
     g_server->begin();
     LOGI(TAG, "bench page on :80 (page %s)", fs ? "from LittleFS" : "MISSING");
 }
-
-}  // namespace bench_web
+}

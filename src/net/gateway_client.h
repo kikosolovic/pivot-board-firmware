@@ -1,10 +1,6 @@
-// TCP connection to the game server, wire v2 (as the networking simulator):
-//   NONCE -> HELLO (token HMAC, flags) -> STATE (stream_on, batch interval, rate,
-//   mode, difficulty, live key), then BATCH/ACK, PING/PONG, CMD/EVENT, STATUS_REQ/STATUS.
-// Secure mode runs it inside TLS; plain mode is plain TCP with HELLO flag BENCH.
-// Reconnects with backoff 0.5 s doubling to 5 s; after (re)registering it resends
-// everything not ACKed for the current boot. Events are sent once, while registered.
-// Polled from the network task on core 0.
+// Game-server session, wire v2: NONCE -> HELLO -> STATE, then BATCH/ACK, PING/PONG, CMD/EVENT,
+// STATUS. TLS or plain TCP. Backoff 0.5 .. 5 s; after (re)registering it resends everything not
+// ACKed this boot. Events are sent once, only while registered.
 #pragma once
 
 #include <stddef.h>
@@ -22,10 +18,8 @@ public:
     GatewayClient(ITransport& t, SampleRing& ring, CommandHandler& cmds);
 
     void setBootId(uint32_t boot_id) { boot_id_ = boot_id; }
-    // Call every net tick. can_connect gates connecting (Wi-Fi up, credentials, clock for TLS).
     void tick(uint32_t now_ms, bool can_connect);
     void disconnect(const char* why);
-    // Sends an EVENT now if registered; otherwise it is dropped (as the simulator).
     void sendEvent(const EventRecord& e);
 
     bool registered() const { return state_ == State::kRegistered; }
@@ -75,7 +69,6 @@ private:
     uint32_t pings_ = 0U;
     char last_err_[64] = "";
 
-    // From STATE. Kept across a reconnect (the board keeps recording while offline).
     bool stream_on_ = false;
     bool key_set_ = false;
     uint8_t mode_ = wire::kModePassive;

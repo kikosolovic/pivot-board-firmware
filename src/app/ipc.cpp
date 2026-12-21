@@ -7,8 +7,8 @@
 namespace ipc {
 namespace {
 StaticQueue_t g_sample_q_buf;
-uint8_t* g_sample_q_storage = nullptr;   // heap, allocated in init() (release only)
-std::atomic<QueueHandle_t> g_sample_q{nullptr};   // set on core 0, read on core 1
+uint8_t* g_sample_q_storage = nullptr;
+std::atomic<QueueHandle_t> g_sample_q{nullptr};
 
 StaticQueue_t g_cmd_q_buf;
 uint8_t g_cmd_q_storage[COMMAND_QUEUE_DEPTH * sizeof(Command)];
@@ -20,7 +20,7 @@ QueueHandle_t g_evt_q = nullptr;
 
 portMUX_TYPE g_net_mux = portMUX_INITIALIZER_UNLOCKED;
 NetStatus g_net = {};
-}  // namespace
+}
 
 std::atomic<bool> g_stream_on{false};
 std::atomic<uint8_t> g_mode{wire::kModePassive};
@@ -70,5 +70,4 @@ NetStatus readNetStatus() {
     portEXIT_CRITICAL(&g_net_mux);
     return s;
 }
-
-}  // namespace ipc
+}

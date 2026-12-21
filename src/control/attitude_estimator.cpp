@@ -13,12 +13,11 @@ static_assert(CONTROL_RATE_HZ * AHRS_GENERATED_PERIOD_S > 0.999F &&
               "control rate must match the AHRS generated sensor period");
 
 void AttitudeEstimator::init() {
-    // A no-op in this build, but always call it: a model change could add init code.
     pivot_ahrs_initialize();
 }
 
 void AttitudeEstimator::reset() {
-    memset(&pivot_ahrs_DW, 0, sizeof(pivot_ahrs_DW));  // F_not_empty = false -> re-init on next step
+    memset(&pivot_ahrs_DW, 0, sizeof(pivot_ahrs_DW));
 }
 
 void AttitudeEstimator::applyPeriod() const {
@@ -32,9 +31,9 @@ Attitude AttitudeEstimator::step(const ImuReading& imu) {
     memcpy(pivot_ahrs_U.accel, imu.accel, sizeof(pivot_ahrs_U.accel));
     memcpy(pivot_ahrs_U.gyro, imu.gyro, sizeof(pivot_ahrs_U.gyro));
     memcpy(pivot_ahrs_U.mag, imu.mag, sizeof(pivot_ahrs_U.mag));
-    applyPeriod();       // before: every step after the first
+    applyPeriod();
     pivot_ahrs_step();   // the first step after a reset initialises inside, so it alone uses 5 ms (negligible)
-    applyPeriod();       // after: right after that init
+    applyPeriod();
     Attitude a{};
     a.roll_rad = pivot_ahrs_Y.euler[0];
     a.pitch_rad = pivot_ahrs_Y.euler[1];
